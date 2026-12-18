@@ -6,6 +6,7 @@ import {
   Copy,
   Crown,
   Dices,
+  Flag,
   Lock,
   LogOut,
   MessageCircle,
@@ -47,9 +48,11 @@ import {
 import {
   COLOR_LABELS,
   COLOR_THEMES,
+  computeFinalPlacements,
   getLegalTokenIds,
   getNextActiveColor,
   getTokenBoardPosition,
+  HOME_GATE_POSITIONS,
   pickBestMoveTokenId,
   PLAYER_ORDER,
   resolveLudoMove,
@@ -126,6 +129,8 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
   const [chatDraft, setChatDraft] = useState('');
   const [secondsLeft, setSecondsLeft] = useState<number>(25);
+  const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
+  const [showEndGameConfirm, setShowEndGameConfirm] = useState(false);
   const [floatingEmoji, setFloatingEmoji] = useState<{
     id: string;
     emoji: string;
@@ -675,6 +680,33 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     }
   };
 
+  const handleEndGame = async () => {
+    if (!room || !isHost || room.roundState !== 'active') return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const finalPlacements = computeFinalPlacements(
+        room.seats,
+        room.tokens,
+        room.captures,
+        room.placements
+      );
+      await updateRoomTurn(room.roomCode, {
+        roundState: 'round_over',
+        placements: finalPlacements,
+        awaitingMove: false,
+        lastEvent: `${currentUser.displayName} ended the game`.slice(0, 140),
+      });
+      setShowEndGameConfirm(false);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to end game.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSendReaction = async (kind: 'emoji' | 'chat', text: string) => {
     if (!room || !text.trim()) return;
     try {
@@ -986,6 +1018,26 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
 
           {/* 15x15 Grid Coordinate Overlay calibrated to image_ba7d70ac.png 12px margin (1.96%) */}
           <div className="absolute inset-[1.96%]">
+            {/* Small Home Gate Lock Icons (disappear once player gets >= 1 capture) */}
+            {activeSeatColors.map((color) => {
+              if ((room.captures[color] ?? 0) >= 1) return null;
+              const gatePos = HOME_GATE_POSITIONS[color];
+              const theme = COLOR_THEMES[color];
+              return (
+                <div
+                  key={`gate-lock-${color}`}
+                  title={`${COLOR_LABELS[color]} Home Gate Locked (1 capture needed)`}
+                  style={{
+                    top: `${(gatePos.row / 15) * 100}%`,
+                    left: `${(gatePos.col / 15) * 100}%`,
+                  }}
+                  className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-[15] w-[3.8%] h-[3.8%] rounded-full bg-white/95 border ${theme.border} shadow-xs flex items-center justify-center`}
+                >
+                  <Lock className={`w-[64%] h-[64%] ${theme.text}`} />
+                </div>
+              );
+            })}
+
             {positionedTokens.map((tk) => {
               const isMovable =
                 isMyTurn &&
@@ -1065,7 +1117,13 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={handleLeaveOrClose}
+                onClick={() => {
+                  if (room.roundState === 'active') {
+                    setShowLeaveConfirm(true);
+                  } else {
+                    handleLeaveOrClose();
+                  }
+                }}
                 title={isHost ? 'Close Room' : 'Leave Room'}
                 className="min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap"
               >
@@ -1148,6 +1206,23 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
             <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
               {actionError}
             </p>
+          )}
+
+          {isHost && room.roundState === 'active' && (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Host Controls
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setShowEndGameConfirm(true)}
+                className="min-h-[44px] px-3.5 py-2 rounded-xl border border-rose-200 dark:border-rose-800/70 bg-rose-50/70 dark:bg-rose-950/30 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Flag className="w-3.5 h-3.5" />
+                <span>End Game</span>
+              </button>
+            </div>
           )}
         </section>
 
@@ -1393,6 +1468,107 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                 className="min-h-[48px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
               >
                 {isHost ? 'Close Room' : 'Leave'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Popup when Leaving/Closing an Active Match */}
+      {showLeaveConfirm && room.roundState === 'active' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+          onClick={() => !busy && setShowLeaveConfirm(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <LogOut className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  {isHost ? 'Close Active Match?' : 'Leave Active Match?'}
+                </h2>
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {isHost
+                    ? `This game is currently in progress. Closing Room ${room.roomCode} will end the match for all players.`
+                    : `This game is currently in progress. Leaving Room ${room.roomCode} will remove your coins from the board.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setShowLeaveConfirm(false)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                Keep Playing
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setShowLeaveConfirm(false);
+                  handleLeaveOrClose();
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap"
+              >
+                {isHost ? 'Yes, Close Room' : 'Yes, Leave Game'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Popup when Host Ends Active Match Early */}
+      {showEndGameConfirm && isHost && room.roundState === 'active' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+          onClick={() => !busy && setShowEndGameConfirm(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Flag className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  End Active Game?
+                </h2>
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Finish Round {room.roundNumber} now and rank players by finished coins, board progress, and captures. You can start a rematch right after.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setShowEndGameConfirm(false)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                Keep Playing
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleEndGame}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap"
+              >
+                Yes, End Game
               </button>
             </div>
           </div>

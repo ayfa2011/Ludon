@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
-  Bot,
   Camera,
   Dices,
   DoorOpen,
@@ -17,7 +16,6 @@ import { onAuthStateChanged, User } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { LudoGameView } from './components/LudoGameView';
 import { LudoRoomView } from './components/LudoRoomView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ProfileCard } from './components/ProfileCard';
@@ -37,7 +35,7 @@ import {
 } from './services/roomService';
 import { LudoRoomDoc, ThemeMode, UserProfile } from './types';
 
-type AppTab = 'online' | 'practice' | 'settings';
+type AppTab = 'online' | 'settings';
 
 const STORAGE_KEYS = {
   theme: 'ludo_link_theme_v1',
@@ -394,8 +392,7 @@ function LudoLinkShell() {
     label: string;
     icon: React.ComponentType<{ className?: string }>;
   }[] = [
-    { id: 'online', label: 'Multiplayer', icon: Users },
-    { id: 'practice', label: 'Offline Bots', icon: Bot },
+    { id: 'online', label: 'Ludo', icon: Users },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
@@ -409,10 +406,6 @@ function LudoLinkShell() {
           title: 'Ludo Link',
           subtitle: 'Create a Ludo room or join directly with a Room ID',
         },
-    practice: {
-      title: 'Offline Practice',
-      subtitle: 'Play vs smart Bots or Pass & Play anywhere without internet',
-    },
     settings: {
       title: 'Settings',
       subtitle: 'Appearance, audio, native PWA install, and player profile sync',
@@ -610,15 +603,6 @@ function LudoLinkShell() {
                       </svg>
                       <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
                     </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('practice')}
-                      className="min-h-[44px] px-4 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline inline-flex items-center gap-1.5"
-                    >
-                      <Bot className="w-4 h-4" />
-                      <span>Or play Offline Practice vs Bots</span>
-                    </button>
                   </div>
                 </div>
               ) : needsInviteProfileSetup && pendingInvite ? (
@@ -738,7 +722,10 @@ function LudoLinkShell() {
                   currentUser={profile}
                   soundEnabled={soundEnabled}
                   onToggleSound={() => setSoundEnabled((prev) => !prev)}
-                  onExitRoom={() => setRoomCodeState(null)}
+                  onExitRoom={() => {
+                    setRoomCodeState(null);
+                    setRejoinCandidate(getActiveRoomCode());
+                  }}
                 />
               ) : (
                 <div className="space-y-6">
@@ -860,13 +847,6 @@ function LudoLinkShell() {
             </>
           )}
 
-          {activeTab === 'practice' && (
-            <LudoGameView
-              soundEnabled={soundEnabled}
-              onToggleSound={() => setSoundEnabled((prev) => !prev)}
-            />
-          )}
-
           {activeTab === 'settings' && (
             <SettingsView
               theme={theme}
@@ -888,7 +868,7 @@ function LudoLinkShell() {
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe"
       >
-        <div className="grid grid-cols-3 items-center h-[60px]">
+        <div className="grid grid-cols-2 items-center h-[60px]">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;

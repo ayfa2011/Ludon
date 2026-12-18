@@ -276,27 +276,41 @@ export async function joinLudoRoom(
   const nextMembers = [...room.memberUids, profile.uid];
   const nextSeats = assignOppositeCornerSeats(nextMembers);
 
-  const batch = writeBatch(db);
-  batch.set(memberRef, {
-    uid: profile.uid,
-    displayName: cleanName,
-    avatarData: cleanAvatar,
-    joinedAt: serverTimestamp(),
-  });
-  batch.update(roomRef, {
-    memberUids: nextMembers,
-    seats: nextSeats,
-    turnColor: 'red',
-    lastEvent: `${cleanName} joined the room`.slice(0, 140),
-    updatedAt: serverTimestamp(),
-  });
+  try {
+    await updateDoc(roomRef, {
+      memberUids: nextMembers,
+      seats: nextSeats,
+      turnColor: 'red',
+      lastEvent: `${cleanName} joined the room`.slice(0, 140),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomCode}`);
+  }
 
   try {
-    await batch.commit();
+    const memberSnap = await getDoc(memberRef);
+    if (memberSnap.exists()) {
+      await updateDoc(memberRef, {
+        displayName: cleanName,
+        avatarData: cleanAvatar,
+      });
+    } else {
+      await setDoc(memberRef, {
+        uid: profile.uid,
+        displayName: cleanName,
+        avatarData: cleanAvatar,
+        joinedAt: serverTimestamp(),
+      });
+    }
     setActiveRoomCode(roomCode);
     return roomCode;
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomCode}`);
+    handleFirestoreError(
+      error,
+      OperationType.WRITE,
+      `rooms/${roomCode}/members/${profile.uid}`
+    );
   }
 }
 

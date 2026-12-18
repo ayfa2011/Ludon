@@ -42,6 +42,14 @@ export const HOME_STRETCH: Record<PlayerColor, [number, number][]> = {
   blue: [[7, 13], [7, 12], [7, 11], [7, 10], [7, 9]],
 };
 
+// Exact board coordinates (in 15x15 grid units) for each player's Home Gate entrance
+export const HOME_GATE_POSITIONS: Record<PlayerColor, { row: number; col: number }> = {
+  red: { row: 13.92, col: 7.5 },
+  green: { row: 7.5, col: 1.08 },
+  yellow: { row: 1.08, col: 7.5 },
+  blue: { row: 7.5, col: 13.92 },
+};
+
 // Exact yard circle centers in 15x15 grid coordinates matching image_ba7d70ac.png
 export const YARD_SLOTS: Record<PlayerColor, [number, number][]> = {
   green: [[2.05, 2.05], [2.05, 3.95], [3.95, 2.05], [3.95, 3.95]],
@@ -133,12 +141,31 @@ export function assignOppositeCornerSeats(
   return seats;
 }
 
+/**
+ * Progress encoding:
+ * -1       = In yard
+ * 0..50    = Outer track steps 0..50
+ * 57       = Outer track step 51 (cell right past the player's Home Gate when looping)
+ * 51..55   = Colored Home lane (only accessible after >= 1 capture)
+ * 56       = Center Home (finished)
+ */
+export function isOuterTrackProgress(progress: number): boolean {
+  return (progress >= 0 && progress <= 50) || progress === 57;
+}
+
+export function getOuterTrackOffset(progress: number): number | null {
+  if (progress === 57) return 51;
+  if (progress >= 0 && progress <= 50) return progress;
+  return null;
+}
+
 export function getOuterTrackIndex(
   color: PlayerColor,
   progress: number
 ): number | null {
-  if (progress < 0 || progress > 50) return null;
-  return (START_TRACK_INDEX[color] + progress) % 52;
+  const offset = getOuterTrackOffset(progress);
+  if (offset === null) return null;
+  return (START_TRACK_INDEX[color] + offset) % 52;
 }
 
 export function getTokenBoardPosition(
@@ -154,12 +181,12 @@ export function getTokenBoardPosition(
     const [r, c] = FINISH_SLOTS[color];
     return { row: r, col: c, cellKey: `finish-${color}` };
   }
-  if (progress >= 51) {
+  if (progress >= 51 && progress <= 55) {
     const idx = progress - 51;
     const [r, c] = HOME_STRETCH[color][idx];
     return { row: r + 0.5, col: c + 0.5, cellKey: `cell-${r}-${c}` };
   }
-  const trackIdx = (START_TRACK_INDEX[color] + progress) % 52;
+  const trackIdx = getOuterTrackIndex(color, progress) ?? START_TRACK_INDEX[color];
   const [r, c] = OUTER_TRACK[trackIdx];
   return { row: r + 0.5, col: c + 0.5, cellKey: `cell-${r}-${c}` };
 }
@@ -168,7 +195,8 @@ export function getTokenBoardPosition(
  * Computes next progress enforcing the Home Gate rule:
  * - A player must capture at least 1 opponent token (hasCaptured = captures[color] >= 1)
  *   before any token can enter the home lane (51..55 -> 56).
- * - If not yet captured, rolling past step 50 wraps around the 52-cell outer track.
+ * - If not yet captured, rolling past step 50 bypasses the home lane and continues
+ *   clockwise along the 52-cell outer track (step 51 -> encoded as 57, then 0, 1, ...).
  */
 export function computeNextProgress(
   currentProgress: number,
@@ -178,21 +206,30 @@ export function computeNextProgress(
   if (currentProgress === -1) {
     return dice === 6 ? 0 : null;
   }
-  if (currentProgress >= 56) return null;
+  if (currentProgress === 56) return null;
 
-  if (currentProgress <= 50) {
+  // Already inside home lane (51..55)
+  if (currentProgress >= 51 && currentProgress <= 55) {
     const raw = currentProgress + dice;
+    return raw <= 56 ? raw : null;
+  }
+
+  // On outer track (0..50 or 57 representing offset 51)
+  const currentOffset = currentProgress === 57 ? 51 : currentProgress;
+  const raw = currentOffset + dice;
+
+  if (currentOffset <= 50) {
     if (raw <= 50) return raw;
     if (hasCaptured) {
       return raw <= 56 ? raw : null;
     }
-    // Home Gate locked: circle around the outer 52-cell track until a capture occurs
-    return raw % 52;
+    const wrappedOffset = raw % 52;
+    return wrappedOffset === 51 ? 57 : wrappedOffset;
   }
 
-  // Already inside home lane (51..55)
-  const raw = currentProgress + dice;
-  return raw <= 56 ? raw : null;
+  // From offset 51 (progress === 57): already past the Home Gate, continue clockwise onto 0..5
+  const wrappedOffset = raw % 52;
+  return wrappedOffset === 51 ? 57 : wrappedOffset;
 }
 
 export function getLegalTokenIds(
@@ -235,24 +272,24 @@ export function pickBestMoveTokenId(
       score += 55;
     } else if (next === 56) {
       score += 130;
-    } else if (next >= 51 && curr < 51) {
+    } else if (next >= 51 && next <= 55 && (curr < 51 || curr === 57)) {
       score += 80;
-    } else if (next <= 50) {
+    } else if (isOuterTrackProgress(next)) {
       const nextTrack = getOuterTrackIndex(color, next)!;
       const hitsOpponent = PLAYER_ORDER.some(
         (other) =>
           other !== color &&
           (tokens[other] ?? []).some(
             (opProg) =>
-              opProg >= 0 &&
-              opProg <= 50 &&
+              isOuterTrackProgress(opProg) &&
               getOuterTrackIndex(other, opProg) === nextTrack &&
               !SAFE_TRACK_INDICES.has(nextTrack)
           )
       );
       if (hitsOpponent) score += 115;
       if (SAFE_TRACK_INDICES.has(nextTrack)) score += 30;
-      score += next * 0.4;
+      const nextOffset = getOuterTrackOffset(next) ?? 0;
+      score += nextOffset * 0.4;
     } else {
       score += next * 0.5;
     }
@@ -338,7 +375,7 @@ export function resolveLudoMove(params: {
   nextTokens[color][tokenId] = nextProgress;
 
   let capturedOpponent: PlayerColor | null = null;
-  if (nextProgress >= 0 && nextProgress <= 50) {
+  if (isOuterTrackProgress(nextProgress)) {
     const targetTrack = getOuterTrackIndex(color, nextProgress)!;
     if (!SAFE_TRACK_INDICES.has(targetTrack)) {
       for (const other of PLAYER_ORDER) {
@@ -346,8 +383,7 @@ export function resolveLudoMove(params: {
         for (let j = 0; j < nextTokens[other].length; j++) {
           const opProg = nextTokens[other][j];
           if (
-            opProg >= 0 &&
-            opProg <= 50 &&
+            isOuterTrackProgress(opProg) &&
             getOuterTrackIndex(other, opProg) === targetTrack
           ) {
             nextTokens[other][j] = -1;
@@ -398,6 +434,16 @@ export function resolveLudoMove(params: {
       : 0
     : 0;
 
+  const prevOffset = getOuterTrackOffset(currentProgress);
+  const nextOffset = getOuterTrackOffset(nextProgress);
+  const loopedPastGate =
+    prevCaptures === 0 &&
+    !capturedOpponent &&
+    prevOffset !== null &&
+    nextOffset !== null &&
+    prevOffset <= 50 &&
+    (nextOffset === 51 || nextOffset < prevOffset);
+
   let eventText = `${playerName} moved ${COLOR_LABELS[color]} (+${dice})`;
   if (allFinished) {
     eventText = `${playerName} finished all tokens!`;
@@ -407,6 +453,8 @@ export function resolveLudoMove(params: {
       : `${playerName} captured ${COLOR_LABELS[capturedOpponent]} — bonus roll!`;
   } else if (reachedHome) {
     eventText = `${playerName} reached Home — bonus roll!`;
+  } else if (loopedPastGate) {
+    eventText = `${playerName} passed locked Home Gate — looping track again!`;
   } else if (currentProgress === -1) {
     eventText = `${playerName} entered the board on a 6!`;
   } else if (dice === 6) {
@@ -427,3 +475,46 @@ export function resolveLudoMove(params: {
     eventText,
   };
 }
+
+function getNormalizedProgressScore(progress: number): number {
+  if (progress === 56) return 100;
+  if (progress >= 51 && progress <= 55) return 52 + (progress - 51);
+  if (progress === 57) return 51;
+  if (progress >= 0 && progress <= 50) return progress;
+  return -1;
+}
+
+export function computeFinalPlacements(
+  seats: Record<PlayerColor, string | null>,
+  tokens: Record<PlayerColor, number[]>,
+  captures: Record<PlayerColor, number>,
+  existingPlacements: PlayerColor[]
+): PlayerColor[] {
+  const result: PlayerColor[] = [...existingPlacements];
+  const remaining = PLAYER_ORDER.filter(
+    (c) => Boolean(seats[c]) && !result.includes(c)
+  );
+
+  remaining.sort((a, b) => {
+    const tokensA = tokens[a] ?? [];
+    const tokensB = tokens[b] ?? [];
+    const finishedA = tokensA.filter((p) => p === 56).length;
+    const finishedB = tokensB.filter((p) => p === 56).length;
+    if (finishedB !== finishedA) return finishedB - finishedA;
+
+    const scoreA = tokensA.reduce(
+      (sum, p) => sum + getNormalizedProgressScore(p),
+      0
+    );
+    const scoreB = tokensB.reduce(
+      (sum, p) => sum + getNormalizedProgressScore(p),
+      0
+    );
+    if (scoreB !== scoreA) return scoreB - scoreA;
+
+    return (captures[b] ?? 0) - (captures[a] ?? 0);
+  });
+
+  return [...result, ...remaining];
+}
+

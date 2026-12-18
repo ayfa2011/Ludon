@@ -228,7 +228,10 @@ service cloud.firestore {
           && isValidRoomMember(incoming())
           && incoming().uid == request.auth.uid
           && incoming().joinedAt == request.time
-          && request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids;
+          && (
+            request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            || request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+          );
 
         allow update: if isSignedIn()
           && isValidRoomCode(roomCode)
