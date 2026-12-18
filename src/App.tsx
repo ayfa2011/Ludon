@@ -1,0 +1,927 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  Bot,
+  Camera,
+  Dices,
+  DoorOpen,
+  ExternalLink,
+  Moon,
+  PlusCircle,
+  RotateCcw,
+  Settings,
+  Sun,
+  Users,
+} from 'lucide-react';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
+import firebaseConfig from '../firebase-applet-config.json';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { LudoGameView } from './components/LudoGameView';
+import { LudoRoomView } from './components/LudoRoomView';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { ProfileCard } from './components/ProfileCard';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { SettingsView } from './components/SettingsView';
+import { auth, db, signInAsGuest, signInWithGoogle, signOutUser } from './firebase';
+import {
+  compressAvatarFile,
+  createLudoRoom,
+  fetchUserProfile,
+  getActiveRoomCode,
+  getSavedProfileCache,
+  joinLudoRoom,
+  saveUserProfile,
+  setActiveRoomCode,
+  syncMemberProfileInRoom,
+} from './services/roomService';
+import { LudoRoomDoc, ThemeMode, UserProfile } from './types';
+
+type AppTab = 'online' | 'practice' | 'settings';
+
+const STORAGE_KEYS = {
+  theme: 'ludo_link_theme_v1',
+  sound: 'ludo_link_sound_v1',
+};
+
+function readInitialInviteCode(): string | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('room')?.trim().toUpperCase();
+    if (code && /^[A-Z0-9]{6}$/.test(code)) {
+      return code;
+    }
+  } catch {
+    // Ignore URL errors
+  }
+  return null;
+}
+
+function LudoLinkShell() {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem(STORAGE_KEYS.theme);
+    if (saved === 'dark' || saved === 'light') return saved;
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches
+    ) {
+      return 'dark';
+    }
+    return 'light';
+  });
+
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem(STORAGE_KEYS.sound);
+    return saved !== 'false';
+  });
+
+  const [activeTab, setActiveTab] = useState<AppTab>('online');
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [guestAuthNeedsConsole, setGuestAuthNeedsConsole] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [needsInviteProfileSetup, setNeedsInviteProfileSetup] = useState(false);
+  const [quickName, setQuickName] = useState('');
+  const [quickAvatar, setQuickAvatar] = useState('');
+  const [quickPhotoError, setQuickPhotoError] = useState<string | null>(null);
+
+  const [activeRoomCode, setRoomCodeState] = useState<string | null>(null);
+  const [rejoinCandidate, setRejoinCandidate] = useState<string | null>(null);
+  const [pendingInvite, setPendingInvite] = useState<string | null>(readInitialInviteCode);
+
+  const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [lobbyError, setLobbyError] = useState<string | null>(null);
+  const [lobbyBusy, setLobbyBusy] = useState<'create' | 'join' | null>(null);
+
+  const joinInputRef = useRef<HTMLInputElement | null>(null);
+  const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const autoAttemptedRef = useRef(false);
+  const guestBootAttemptedRef = useRef(false);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    localStorage.setItem(STORAGE_KEYS.theme, theme);
+
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', theme === 'dark' ? '#0f172a' : '#f8fafc');
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.sound, String(soundEnabled));
+  }, [soundEnabled]);
+
+  const tryGuestBoot = useCallback(async () => {
+    setAuthError(null);
+    setGuestAuthNeedsConsole(false);
+    try {
+      await signInAsGuest();
+    } catch (err: unknown) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (
+        code === 'auth/operation-not-allowed' ||
+        code === 'auth/admin-restricted-operation'
+      ) {
+        setGuestAuthNeedsConsole(true);
+      } else {
+        setAuthError(
+          err instanceof Error ? err.message : 'Unable to start guest session.'
+        );
+      }
+      setAuthLoading(false);
+    }
+  }, []);
+
+  // Automatically authenticate via Guest (Anonymous Auth) or existing session — zero forced login!
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        setAuthUser(null);
+        setProfile(null);
+        setRoomCodeState(null);
+        setRejoinCandidate(null);
+        if (!guestBootAttemptedRef.current) {
+          guestBootAttemptedRef.current = true;
+          await tryGuestBoot();
+          return;
+        }
+        setAuthLoading(false);
+        return;
+      }
+
+      setAuthUser(user);
+      setGuestAuthNeedsConsole(false);
+
+      const cached = getSavedProfileCache(user.uid);
+      let resolvedProfile: UserProfile | null = cached;
+
+      try {
+        const remote = await fetchUserProfile(user.uid);
+        if (remote) {
+          resolvedProfile = remote;
+        }
+      } catch {
+        // Offline or network hiccup; use local cache if available
+      }
+
+      if (resolvedProfile) {
+        setProfile(resolvedProfile);
+        setNeedsInviteProfileSetup(false);
+        setAuthLoading(false);
+      } else {
+        const defaultName = (
+          user.displayName ||
+          user.email?.split('@')[0] ||
+          'Player'
+        ).slice(0, 40);
+        const starter: UserProfile = {
+          uid: user.uid,
+          displayName: defaultName,
+          avatarData: '',
+        };
+        setProfile(starter);
+        if (pendingInvite) {
+          // Brand-new link recipient: ask only for quick Name + Photo (no Google login!) and save to Firebase
+          setNeedsInviteProfileSetup(true);
+        } else {
+          try {
+            await saveUserProfile(starter);
+          } catch {
+            // Non-blocking initial write
+          }
+        }
+        setAuthLoading(false);
+      }
+    });
+    return () => unsub();
+  }, [pendingInvite, tryGuestBoot]);
+
+  // Handle WhatsApp direct invite link (?room=XXXXXX) or seamless disconnect rejoin
+  useEffect(() => {
+    if (!authUser || !profile || needsInviteProfileSetup || autoAttemptedRef.current) {
+      return;
+    }
+    autoAttemptedRef.current = true;
+
+    const runAutoFlow = async () => {
+      if (pendingInvite) {
+        setLobbyBusy('join');
+        setLobbyError(null);
+        try {
+          const joined = await joinLudoRoom(pendingInvite, profile);
+          setRoomCodeState(joined);
+          setRejoinCandidate(joined);
+          setActiveTab('online');
+        } catch (err) {
+          setLobbyError(
+            err instanceof Error ? err.message : 'Unable to join invited room.'
+          );
+        } finally {
+          setLobbyBusy(null);
+          setPendingInvite(null);
+          try {
+            const url = new URL(window.location.href);
+            url.searchParams.delete('room');
+            window.history.replaceState({}, '', url.toString());
+          } catch {
+            // Ignore history API issues
+          }
+        }
+        return;
+      }
+
+      const savedRoom = getActiveRoomCode();
+      if (!savedRoom) return;
+      try {
+        const snap = await getDoc(doc(db, 'rooms', savedRoom));
+        if (!snap.exists()) {
+          setActiveRoomCode(null);
+          return;
+        }
+        const data = snap.data() as LudoRoomDoc;
+        if (data.status === 'open' && data.memberUids.includes(authUser.uid)) {
+          setRejoinCandidate(savedRoom);
+          setRoomCodeState(savedRoom);
+        } else {
+          setActiveRoomCode(null);
+        }
+      } catch {
+        // Offline or inaccessible; keep button hidden cleanly
+      }
+    };
+
+    runAutoFlow();
+  }, [authUser, profile, needsInviteProfileSetup, pendingInvite]);
+
+  const handleQuickInviteSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authUser || !pendingInvite) return;
+    const clean = quickName.trim().slice(0, 40) || 'Player';
+    const nextProfile: UserProfile = {
+      uid: authUser.uid,
+      displayName: clean,
+      avatarData: quickAvatar,
+    };
+    setLobbyBusy('join');
+    setLobbyError(null);
+    try {
+      await saveUserProfile(nextProfile);
+      setProfile(nextProfile);
+      setNeedsInviteProfileSetup(false);
+      const joined = await joinLudoRoom(pendingInvite, nextProfile);
+      setRoomCodeState(joined);
+      setRejoinCandidate(joined);
+      setPendingInvite(null);
+      setActiveTab('online');
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('room');
+        window.history.replaceState({}, '', url.toString());
+      } catch {
+        // Ignore history issues
+      }
+    } catch (err) {
+      setLobbyError(
+        err instanceof Error ? err.message : 'Unable to save profile and join room.'
+      );
+    } finally {
+      setLobbyBusy(null);
+    }
+  };
+
+  const handleQuickPhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setQuickPhotoError(null);
+    try {
+      const compressed = await compressAvatarFile(file);
+      setQuickAvatar(compressed);
+    } catch (err) {
+      setQuickPhotoError(
+        err instanceof Error ? err.message : 'Unable to process photo.'
+      );
+    }
+  };
+
+  const handleSignInGoogle = async () => {
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Google Sign-In was cancelled or failed.'
+      );
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setActiveRoomCode(null);
+    setRoomCodeState(null);
+    setRejoinCandidate(null);
+    autoAttemptedRef.current = false;
+    guestBootAttemptedRef.current = false;
+    await signOutUser();
+  };
+
+  const handleSaveProfile = useCallback(
+    async (next: UserProfile) => {
+      await saveUserProfile(next);
+      setProfile(next);
+      if (activeRoomCode) {
+        await syncMemberProfileInRoom(activeRoomCode, next);
+      }
+    },
+    [activeRoomCode]
+  );
+
+  const handleCreateLudo = async () => {
+    if (!profile || lobbyBusy) return;
+    setLobbyBusy('create');
+    setLobbyError(null);
+    try {
+      await saveUserProfile(profile);
+      const code = await createLudoRoom(profile);
+      setRoomCodeState(code);
+      setRejoinCandidate(code);
+      setActiveTab('online');
+    } catch (err) {
+      setLobbyError(
+        err instanceof Error ? err.message : 'Could not create Ludo room.'
+      );
+    } finally {
+      setLobbyBusy(null);
+    }
+  };
+
+  const handleJoinLudo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profile || lobbyBusy) return;
+    setLobbyBusy('join');
+    setLobbyError(null);
+    try {
+      await saveUserProfile(profile);
+      const code = await joinLudoRoom(joinCodeInput, profile);
+      setRoomCodeState(code);
+      setRejoinCandidate(code);
+      setJoinCodeInput('');
+      setActiveTab('online');
+    } catch (err) {
+      setLobbyError(
+        err instanceof Error ? err.message : 'Could not join that room ID.'
+      );
+    } finally {
+      setLobbyBusy(null);
+    }
+  };
+
+  const navItems: {
+    id: AppTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }[] = [
+    { id: 'online', label: 'Multiplayer', icon: Users },
+    { id: 'practice', label: 'Offline Bots', icon: Bot },
+    { id: 'settings', label: 'Settings', icon: Settings },
+  ];
+
+  const headerMeta: Record<AppTab, { title: string; subtitle: string }> = {
+    online: activeRoomCode
+      ? {
+          title: `Ludo Room ${activeRoomCode}`,
+          subtitle: 'Live 2–4 player match with Home Gate rules and instant invites',
+        }
+      : {
+          title: 'Ludo Link',
+          subtitle: 'Create a Ludo room or join directly with a Room ID',
+        },
+    practice: {
+      title: 'Offline Practice',
+      subtitle: 'Play vs smart Bots or Pass & Play anywhere without internet',
+    },
+    settings: {
+      title: 'Settings',
+      subtitle: 'Appearance, audio, native PWA install, and player profile sync',
+    },
+  };
+
+  const firebaseProvidersUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`;
+
+  return (
+    <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      {/* Desktop Left Navigation Rail */}
+      <aside className="hidden lg:flex w-64 shrink-0 flex-col justify-between border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sticky top-0 h-screen">
+        <div className="space-y-8">
+          <a
+            href="#online"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveTab('online');
+            }}
+            className="flex items-center gap-3 px-2 py-1 focus:outline-none"
+          >
+            <img src="/icon.svg" alt="" className="w-8 h-8 rounded-lg shrink-0" />
+            <span className="font-display text-xl font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+              Ludo Link
+            </span>
+          </a>
+
+          <nav aria-label="Primary navigation" className="space-y-1.5">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center gap-3 text-sm font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  <Icon className="w-5 h-5 shrink-0" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        <div className="space-y-3 pt-4 border-t border-slate-100 dark:border-slate-800">
+          <PWAInstallButton className="w-full" />
+        </div>
+      </aside>
+
+      {/* Main App Shell Column */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Mobile Compact Sticky Top App Bar (52px) */}
+        <header className="lg:hidden sticky top-0 z-30 h-[52px] px-4 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 pt-safe">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img src="/icon.svg" alt="" className="w-7 h-7 rounded-lg shrink-0" />
+            <span className="font-display text-base font-bold text-slate-900 dark:text-white truncate">
+              {headerMeta[activeTab].title}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+              aria-label="Toggle theme"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </header>
+
+        {/* Desktop Workspace Header */}
+        <header className="hidden lg:flex items-center justify-between gap-8 px-8 py-4 border-b border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md sticky top-0 z-20">
+          <div className="min-w-0">
+            <h1 className="text-xl font-bold text-slate-900 dark:text-white truncate">
+              {headerMeta[activeTab].title}
+            </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+              {headerMeta[activeTab].subtitle}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+              aria-label="Toggle theme"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </header>
+
+        {/* Scrollable Workspace Body */}
+        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7 pb-24 lg:pb-10">
+          {activeTab === 'online' && (
+            <>
+              {authLoading ? (
+                <div className="max-w-md mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center space-y-3">
+                  <div className="w-8 h-8 mx-auto rounded-full border-2 border-emerald-600 border-t-transparent animate-spin" />
+                  <p className="text-sm text-slate-600 dark:text-slate-300">
+                    {pendingInvite
+                      ? `Connecting directly to Room ${pendingInvite}...`
+                      : 'Preparing Ludo Link...'}
+                  </p>
+                </div>
+              ) : !authUser || !profile ? (
+                <div className="max-w-lg mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8 text-center space-y-5">
+                  <div className="w-16 h-16 mx-auto rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex items-center justify-center text-emerald-700 dark:text-emerald-400">
+                    <Dices className="w-8 h-8" />
+                  </div>
+
+                  {guestAuthNeedsConsole ? (
+                    <div className="space-y-3 text-left">
+                      <h2 className="text-xl font-bold text-slate-900 dark:text-white text-center">
+                        Enable No-Login Guest Access
+                      </h2>
+                      <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                        To let link recipients join directly without Google Sign-In and save their profile in Firebase, enable <strong>Anonymous</strong> sign-in once in your Firebase Console:
+                      </p>
+                      <ol className="text-xs text-slate-600 dark:text-slate-300 space-y-1.5 bg-slate-50 dark:bg-slate-800/70 rounded-xl p-4 border border-slate-200 dark:border-slate-700">
+                        <li>1. Open Firebase Authentication Sign-in Providers.</li>
+                        <li>2. Click <strong>Add new provider</strong> &rarr; <strong>Anonymous</strong>.</li>
+                        <li>3. Toggle <strong>Enable</strong> ON and click <strong>Save</strong>.</li>
+                      </ol>
+                      <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                        <a
+                          href={firebaseProvidersUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap"
+                        >
+                          <span>Open Firebase Auth Providers</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={tryGuestBoot}
+                          className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          Retry Direct Join
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <h2 className="text-2xl font-bold text-slate-900 dark:text-white">
+                        {pendingInvite ? `Join Ludo Room ${pendingInvite}` : 'Ludo Link'}
+                      </h2>
+                      <p className="text-sm text-slate-600 dark:text-slate-300">
+                        Tap below to connect and enter the game.
+                      </p>
+                    </div>
+                  )}
+
+                  {authError && (
+                    <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                      {authError}
+                    </p>
+                  )}
+
+                  <div className="flex flex-col items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      disabled={signingIn}
+                      onClick={handleSignInGoogle}
+                      className="min-h-[48px] px-6 py-2.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-900 dark:text-white text-sm font-semibold inline-flex items-center justify-center gap-3 shadow-xs transition-colors whitespace-nowrap"
+                    >
+                      <svg viewBox="0 0 24 24" className="w-5 h-5 shrink-0" aria-hidden="true">
+                        <path
+                          fill="#4285F4"
+                          d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
+                        />
+                        <path
+                          fill="#34A853"
+                          d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"
+                        />
+                        <path
+                          fill="#FBBC05"
+                          d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"
+                        />
+                        <path
+                          fill="#EA4335"
+                          d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"
+                        />
+                      </svg>
+                      <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('practice')}
+                      className="min-h-[44px] px-4 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline inline-flex items-center gap-1.5"
+                    >
+                      <Bot className="w-4 h-4" />
+                      <span>Or play Offline Practice vs Bots</span>
+                    </button>
+                  </div>
+                </div>
+              ) : needsInviteProfileSetup && pendingInvite ? (
+                /* Zero-Login Direct Invite Setup: Name + Photo -> Save in Firebase -> Enter Room */
+                <div className="max-w-md mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-7 space-y-5">
+                  <div className="text-center space-y-1.5">
+                    <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 font-mono-tabular">
+                      DIRECT INVITE · ROOM {pendingInvite}
+                    </div>
+                    <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+                      Enter Your Name &amp; Photo
+                    </h2>
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                      No login needed. Your profile is saved automatically so you can join straight in.
+                    </p>
+                  </div>
+
+                  <form onSubmit={handleQuickInviteSubmit} className="space-y-5">
+                    <div className="flex flex-col items-center gap-3">
+                      <div className="relative">
+                        {quickAvatar ? (
+                          <img
+                            src={quickAvatar}
+                            alt="Player avatar"
+                            className="w-20 h-20 rounded-2xl object-cover border border-slate-200 dark:border-slate-700"
+                          />
+                        ) : (
+                          <div className="w-20 h-20 rounded-2xl bg-slate-900 dark:bg-emerald-700 text-white font-display text-2xl font-bold flex items-center justify-center">
+                            {(quickName.trim()[0] || 'P').toUpperCase()}
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => quickPhotoInputRef.current?.click()}
+                          aria-label="Add profile photo"
+                          className="absolute -bottom-2 -right-2 w-8 h-8 rounded-full bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 flex items-center justify-center shadow-sm"
+                        >
+                          <Camera className="w-4 h-4" />
+                        </button>
+                        <input
+                          ref={quickPhotoInputRef}
+                          type="file"
+                          accept="image/*"
+                          onChange={handleQuickPhotoChange}
+                          className="hidden"
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => quickPhotoInputRef.current?.click()}
+                        className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
+                      >
+                        {quickAvatar ? 'Change Photo' : 'Add Photo (Optional)'}
+                      </button>
+
+                      {quickPhotoError && (
+                        <p className="text-xs text-rose-600 dark:text-rose-400">
+                          {quickPhotoError}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="quick-player-name"
+                        className="block text-xs font-semibold text-slate-600 dark:text-slate-300"
+                      >
+                        Player Name
+                      </label>
+                      <input
+                        id="quick-player-name"
+                        type="text"
+                        required
+                        maxLength={40}
+                        value={quickName}
+                        onChange={(e) => setQuickName(e.target.value)}
+                        placeholder="Enter your name"
+                        className="min-h-[48px] w-full px-4 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                      />
+                    </div>
+
+                    {lobbyError && (
+                      <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                        {lobbyError}
+                      </p>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={lobbyBusy !== null}
+                      className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                    >
+                      <span>
+                        {lobbyBusy === 'join'
+                          ? `Joining ${pendingInvite}...`
+                          : `Join Room ${pendingInvite}`}
+                      </span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNeedsInviteProfileSetup(false);
+                        setPendingInvite(null);
+                      }}
+                      className="w-full min-h-[40px] text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                    >
+                      Go to Home Lobby instead
+                    </button>
+                  </form>
+                </div>
+              ) : activeRoomCode ? (
+                <LudoRoomView
+                  roomCode={activeRoomCode}
+                  currentUser={profile}
+                  soundEnabled={soundEnabled}
+                  onToggleSound={() => setSoundEnabled((prev) => !prev)}
+                  onExitRoom={() => setRoomCodeState(null)}
+                />
+              ) : (
+                <div className="space-y-6">
+                  {/* Saved Player Profile (Name + Photo Upload/Change — Saved in Firebase) */}
+                  <ProfileCard
+                    profile={profile}
+                    onSaveProfile={handleSaveProfile}
+                  />
+
+                  {/* Rejoin Banner if player disconnected or backed out of an active room */}
+                  {rejoinCandidate && (
+                    <section className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-4 flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-sm text-slate-900 dark:text-white">
+                        You have an active Ludo match in room{' '}
+                        <span className="font-mono-tabular font-bold">
+                          {rejoinCandidate}
+                        </span>
+                        .
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setRoomCodeState(rejoinCandidate)}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                        <span>Rejoin Room {rejoinCandidate}</span>
+                      </button>
+                    </section>
+                  )}
+
+                  {lobbyError && (
+                    <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-300">
+                      {lobbyError}
+                    </div>
+                  )}
+
+                  {/* Primary Open Screen: Create Ludo & Join Ludo */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    {/* Create Ludo Card */}
+                    <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col justify-between gap-6">
+                      <div className="space-y-3">
+                        <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400 flex items-center justify-center">
+                          <PlusCircle className="w-6 h-6" />
+                        </div>
+                        <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+                          Create Ludo
+                        </h2>
+                        <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                          Open a new Ludo board for 2 to 4 players, generate a 6-character Room Code, and share it directly on WhatsApp.
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={lobbyBusy !== null}
+                        onClick={handleCreateLudo}
+                        className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 active:scale-[0.98] transition-all whitespace-nowrap"
+                      >
+                        <PlusCircle className="w-4 h-4 shrink-0" />
+                        <span>
+                          {lobbyBusy === 'create' ? 'Creating Room...' : 'Create Ludo'}
+                        </span>
+                      </button>
+                    </section>
+
+                    {/* Join Ludo Card */}
+                    <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col justify-between gap-6">
+                      <div className="space-y-3">
+                        <div className="w-12 h-12 rounded-2xl bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-400 flex items-center justify-center">
+                          <DoorOpen className="w-6 h-6" />
+                        </div>
+                        <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+                          Join Ludo
+                        </h2>
+                        <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                          Enter the 6-character Room ID shared by your friend to jump straight onto the Ludo board.
+                        </p>
+                      </div>
+
+                      <form onSubmit={handleJoinLudo} className="space-y-3">
+                        <label
+                          htmlFor="room-id-input"
+                          className="block text-xs font-semibold text-slate-500 dark:text-slate-400"
+                        >
+                          Enter Room ID
+                        </label>
+                        <div className="flex items-center gap-2.5">
+                          <input
+                            ref={joinInputRef}
+                            id="room-id-input"
+                            type="text"
+                            maxLength={6}
+                            value={joinCodeInput}
+                            onChange={(e) =>
+                              setJoinCodeInput(e.target.value.toUpperCase())
+                            }
+                            placeholder="e.g. K7M9P2"
+                            className="min-h-[48px] flex-1 px-4 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-base font-mono-tabular font-bold uppercase tracking-widest text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                          />
+                          <button
+                            type="submit"
+                            disabled={
+                              lobbyBusy !== null ||
+                              joinCodeInput.trim().length !== 6
+                            }
+                            className="min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                          >
+                            <span>
+                              {lobbyBusy === 'join' ? 'Joining...' : 'Join Ludo'}
+                            </span>
+                            <ArrowRight className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </form>
+                    </section>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          {activeTab === 'practice' && (
+            <LudoGameView
+              soundEnabled={soundEnabled}
+              onToggleSound={() => setSoundEnabled((prev) => !prev)}
+            />
+          )}
+
+          {activeTab === 'settings' && (
+            <SettingsView
+              theme={theme}
+              onChangeTheme={setTheme}
+              soundEnabled={soundEnabled}
+              onChangeSound={setSoundEnabled}
+              userEmail={authUser?.email ?? null}
+              isAnonymous={Boolean(authUser?.isAnonymous)}
+              profile={profile}
+              onConnectGoogle={handleSignInGoogle}
+              onSignOut={handleSignOut}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Mobile Fixed Bottom Tab Bar (60px) */}
+      <nav
+        aria-label="Mobile navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe"
+      >
+        <div className="grid grid-cols-3 items-center h-[60px]">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`min-h-[44px] h-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  active
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                <Icon className={`w-[22px] h-[22px] ${active ? 'stroke-[2.25]' : ''}`} />
+                <span className="text-[11px] font-medium tracking-tight whitespace-nowrap">
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      <OfflineIndicator />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <LudoLinkShell />
+    </ErrorBoundary>
+  );
+}

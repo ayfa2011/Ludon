@@ -1,0 +1,206 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Saved player profile with display name and compressed avatar photo.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "avatarData": {
+          "type": "string",
+          "maxLength": 45000
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "avatarData", "updatedAt"]
+    },
+    "LudoRoom": {
+      "title": "LudoRoom",
+      "description": "Real-time multiplayer Ludo room supporting 2 to 4 players, turn timer, Home Gate captures, and rematch.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "closed"]
+        },
+        "roundState": {
+          "type": "string",
+          "enum": ["lobby", "active", "round_over"]
+        },
+        "roundNumber": {
+          "type": "number"
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded list of up to 4 joined player UIDs."
+        },
+        "seats": {
+          "type": "object",
+          "description": "Map of seat color (red, green, yellow, blue) to assigned player UID or null."
+        },
+        "tokens": {
+          "type": "object",
+          "description": "Map of seat color to 4-element token progress array (-1..56)."
+        },
+        "captures": {
+          "type": "object",
+          "description": "Map of seat color to capture count for the Home Gate rule."
+        },
+        "placements": {
+          "type": "array",
+          "description": "Ordered list of finished player colors (1st, 2nd, 3rd)."
+        },
+        "turnColor": {
+          "type": "string",
+          "enum": ["red", "green", "yellow", "blue"]
+        },
+        "diceValue": {
+          "type": "number"
+        },
+        "awaitingMove": {
+          "type": "boolean"
+        },
+        "consecutiveSixes": {
+          "type": "number"
+        },
+        "turnDeadlineMs": {
+          "type": "number"
+        },
+        "lastEvent": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "roomCode",
+        "hostUid",
+        "status",
+        "roundState",
+        "roundNumber",
+        "memberUids",
+        "seats",
+        "tokens",
+        "captures",
+        "placements",
+        "turnColor",
+        "diceValue",
+        "awaitingMove",
+        "consecutiveSixes",
+        "turnDeadlineMs",
+        "lastEvent",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomMember": {
+      "title": "RoomMember",
+      "description": "Player profile snapshot (name and avatar) inside a Ludo room.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "avatarData": {
+          "type": "string",
+          "maxLength": 45000
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "avatarData", "joinedAt"]
+    },
+    "RoomReaction": {
+      "title": "RoomReaction",
+      "description": "Quick emoji reaction or short chat message inside a Ludo room.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["emoji", "chat"]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "senderName", "kind", "text", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private player profile storing saved display name and avatar photo."
+    },
+    "/rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/LudoRoom" },
+      "description": "Multiplayer Ludo match room keyed by 6-character Room Code."
+    },
+    "/rooms/{roomCode}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/RoomMember" },
+      "description": "Member display name and avatar inside a Ludo room."
+    },
+    "/rooms/{roomCode}/reactions/{reactionId}": {
+      "schema": { "$ref": "#/entities/RoomReaction" },
+      "description": "Quick emoji reactions and chat messages inside a Ludo room."
+    }
+  }
+}

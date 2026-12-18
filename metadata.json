@@ -1,0 +1,6 @@
+{
+  "name": "Dinachari",
+  "description": "Installable native web app for daily focus sessions, habit tracking, and offline notes in English and Kannada.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

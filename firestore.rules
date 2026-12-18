@@ -1,0 +1,269 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened helpers
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'avatarData', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'avatarData', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 40
+        && data.avatarData is string
+        && data.avatarData.size() <= 45000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidColorMap4(m) {
+      return m is map
+        && m.keys().hasAll(['red', 'green', 'yellow', 'blue'])
+        && m.keys().hasOnly(['red', 'green', 'yellow', 'blue']);
+    }
+
+    function isValidLudoRoom(data) {
+      return data.keys().hasAll([
+          'roomCode', 'hostUid', 'status', 'roundState', 'roundNumber',
+          'memberUids', 'seats', 'tokens', 'captures', 'placements',
+          'turnColor', 'diceValue', 'awaitingMove', 'consecutiveSixes',
+          'turnDeadlineMs', 'lastEvent', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode', 'hostUid', 'status', 'roundState', 'roundNumber',
+          'memberUids', 'seats', 'tokens', 'captures', 'placements',
+          'turnColor', 'diceValue', 'awaitingMove', 'consecutiveSixes',
+          'turnDeadlineMs', 'lastEvent', 'createdAt', 'updatedAt'
+        ])
+        && isValidRoomCode(data.roomCode)
+        && isValidId(data.hostUid)
+        && data.status in ['open', 'closed']
+        && data.roundState in ['lobby', 'active', 'round_over']
+        && data.roundNumber is number
+        && data.roundNumber >= 1
+        && data.memberUids is list
+        && data.memberUids.size() >= 1
+        && data.memberUids.size() <= 4
+        && data.memberUids[0] is string
+        && isValidColorMap4(data.seats)
+        && isValidColorMap4(data.tokens)
+        && isValidColorMap4(data.captures)
+        && data.placements is list
+        && data.placements.size() <= 4
+        && (data.placements.size() == 0 || data.placements[0] is string)
+        && data.turnColor in ['red', 'green', 'yellow', 'blue']
+        && data.diceValue is number
+        && data.diceValue >= 1
+        && data.diceValue <= 6
+        && data.awaitingMove is bool
+        && data.consecutiveSixes is number
+        && data.consecutiveSixes >= 0
+        && data.consecutiveSixes <= 3
+        && data.turnDeadlineMs is number
+        && data.lastEvent is string
+        && data.lastEvent.size() <= 140
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'avatarData', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'avatarData', 'joinedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 40
+        && data.avatarData is string
+        && data.avatarData.size() <= 45000
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidRoomReaction(data) {
+      return data.keys().hasAll(['uid', 'senderName', 'kind', 'text', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'senderName', 'kind', 'text', 'createdAt'])
+        && isValidId(data.uid)
+        && data.senderName is string
+        && data.senderName.size() >= 1
+        && data.senderName.size() <= 40
+        && data.kind in ['emoji', 'chat']
+        && data.text is string
+        && data.text.size() >= 1
+        && data.text.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    // User Profiles (strictly private to owner)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarData', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Ludo Multiplayer Rooms
+    match /rooms/{roomCode} {
+      allow get: if isSignedIn() && isValidRoomCode(roomCode);
+      allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+      allow create: if isSignedIn()
+        && isValidRoomCode(roomCode)
+        && isValidLudoRoom(incoming())
+        && incoming().roomCode == roomCode
+        && incoming().hostUid == request.auth.uid
+        && incoming().status == 'open'
+        && incoming().roundState == 'lobby'
+        && incoming().roundNumber == 1
+        && incoming().memberUids.size() == 1
+        && incoming().memberUids[0] == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidRoomCode(roomCode)
+        && existing().status != 'closed'
+        && isValidLudoRoom(incoming())
+        && incoming().roomCode == existing().roomCode
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: New player joins lobby
+          (
+            existing().roundState == 'lobby'
+            && !(request.auth.uid in existing().memberUids)
+            && existing().memberUids.size() < 4
+            && incoming().memberUids.hasAll(existing().memberUids)
+            && incoming().memberUids.size() == existing().memberUids.size() + 1
+            && request.auth.uid in incoming().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'seats', 'turnColor', 'lastEvent', 'updatedAt'])
+          )
+          // Action 2: Host starts match or triggers rematch
+          || (
+            request.auth.uid == existing().hostUid
+            && existing().memberUids.size() >= 2
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'roundState', 'roundNumber', 'seats', 'tokens', 'captures',
+              'placements', 'turnColor', 'diceValue', 'awaitingMove',
+              'consecutiveSixes', 'turnDeadlineMs', 'lastEvent', 'updatedAt'
+            ])
+          )
+          // Action 3: Active member plays turn (roll, move, or auto-move timeout)
+          || (
+            request.auth.uid in existing().memberUids
+            && existing().roundState == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'tokens', 'captures', 'placements', 'roundState', 'turnColor',
+              'diceValue', 'awaitingMove', 'consecutiveSixes', 'turnDeadlineMs',
+              'lastEvent', 'updatedAt'
+            ])
+          )
+          // Action 4: Host kicks a player or non-host member leaves self
+          || (
+            (
+              (
+                request.auth.uid == existing().hostUid
+                && existing().memberUids.hasAll(incoming().memberUids)
+                && incoming().memberUids.size() < existing().memberUids.size()
+                && incoming().hostUid in incoming().memberUids
+              )
+              || (
+                request.auth.uid in existing().memberUids
+                && request.auth.uid != existing().hostUid
+                && !(request.auth.uid in incoming().memberUids)
+                && existing().memberUids.hasAll(incoming().memberUids)
+                && incoming().memberUids.size() == existing().memberUids.size() - 1
+              )
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'memberUids', 'seats', 'turnColor', 'roundState', 'placements', 'lastEvent', 'updatedAt'
+            ])
+          )
+          // Action 5: Host closes room (terminal lock)
+          || (
+            request.auth.uid == existing().hostUid
+            && incoming().status == 'closed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+
+      // Subcollection: Room Members (name + avatar photo)
+      match /members/{memberUid} {
+        allow get, list: if isSignedIn()
+          && (
+            request.auth.uid == memberUid
+            || request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+          );
+
+        allow create: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(memberUid)
+          && request.auth.uid == memberUid
+          && isValidRoomMember(incoming())
+          && incoming().uid == request.auth.uid
+          && incoming().joinedAt == request.time
+          && request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids;
+
+        allow update: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(memberUid)
+          && request.auth.uid == memberUid
+          && isValidRoomMember(incoming())
+          && incoming().uid == existing().uid
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarData']);
+
+        allow delete: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(memberUid)
+          && (
+            request.auth.uid == memberUid
+            || get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostUid == request.auth.uid
+          );
+      }
+
+      // Subcollection: Quick Emoji Reactions & Chat
+      match /reactions/{reactionId} {
+        allow get, list: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids;
+
+        allow create: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(reactionId)
+          && isValidRoomReaction(incoming())
+          && incoming().uid == request.auth.uid
+          && incoming().createdAt == request.time
+          && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids;
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}
