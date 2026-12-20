@@ -448,7 +448,7 @@ function LudoLinkShell() {
             }}
             className="flex items-center gap-3 px-2 py-1 focus:outline-none"
           >
-            <img src="/icon.svg" alt="" className="w-8 h-8 rounded-lg shrink-0" />
+            <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="" className="w-8 h-8 rounded-lg shrink-0" />
             <span className="font-display text-xl font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
               Ludo Link
             </span>
@@ -487,7 +487,7 @@ function LudoLinkShell() {
         {/* Mobile Compact Sticky Top App Bar (52px) */}
         <header className="lg:hidden sticky top-0 z-30 h-[52px] px-4 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 pt-safe">
           <div className="flex items-center gap-2.5 min-w-0">
-            <img src="/icon.svg" alt="" className="w-7 h-7 rounded-lg shrink-0" />
+            <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="" className="w-7 h-7 rounded-lg shrink-0" />
             <span className="font-display text-base font-bold text-slate-900 dark:text-white truncate">
               {headerMeta[activeTab].title}
             </span>

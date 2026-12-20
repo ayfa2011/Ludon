@@ -983,7 +983,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         <section className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
           <div className="w-full max-w-[260px] mx-auto aspect-square rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white">
             <img
-              src="/assets/aistudio/image_ba7d70ac.png"
+              src={`${import.meta.env.BASE_URL}assets/aistudio/image_ba7d70ac.png`}
               alt="Ludo Board Preview"
               className="w-full h-full object-contain block"
             />
@@ -1017,7 +1017,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       <div className="lg:col-span-7 flex flex-col items-center gap-3">
         <div className="relative w-full max-w-[600px] aspect-square rounded-2xl overflow-hidden border border-slate-300 dark:border-slate-700 bg-white shadow-sm select-none">
           <img
-            src="/assets/aistudio/image_ba7d70ac.png"
+            src={`${import.meta.env.BASE_URL}assets/aistudio/image_ba7d70ac.png`}
             alt="Ludo 15x15 Board"
             draggable={false}
             className="w-full h-full object-contain block pointer-events-none"
