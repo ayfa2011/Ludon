@@ -98,6 +98,27 @@ function LudoLinkShell() {
   const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const autoAttemptedRef = useRef(false);
   const guestBootAttemptedRef = useRef(false);
+  const pendingInviteRef = useRef<string | null>(pendingInvite);
+
+  useEffect(() => {
+    pendingInviteRef.current = pendingInvite;
+  }, [pendingInvite]);
+
+  const formatJoinError = (err: unknown, fallback: string): string => {
+    if (!(err instanceof Error) || !err.message) return fallback;
+    try {
+      const parsed = JSON.parse(err.message) as { error?: string };
+      if (parsed && typeof parsed.error === 'string') {
+        if (parsed.error.toLowerCase().includes('permission')) {
+          return 'Unable to join right now (permission check failed). Please ask the host to confirm the room is still in the lobby.';
+        }
+        return parsed.error;
+      }
+    } catch {
+      // Plain error message
+    }
+    return err.message;
+  };
 
   useEffect(() => {
     const root = document.documentElement;
@@ -190,7 +211,7 @@ function LudoLinkShell() {
           avatarData: '',
         };
         setProfile(starter);
-        if (pendingInvite) {
+        if (pendingInviteRef.current) {
           // Brand-new link recipient: ask only for quick Name + Photo (no Google login!) and save to Firebase
           setNeedsInviteProfileSetup(true);
         } else {
@@ -204,7 +225,7 @@ function LudoLinkShell() {
       }
     });
     return () => unsub();
-  }, [pendingInvite, tryGuestBoot]);
+  }, [tryGuestBoot]);
 
   // Handle WhatsApp direct invite link (?room=XXXXXX) or seamless disconnect rejoin
   useEffect(() => {
@@ -223,9 +244,7 @@ function LudoLinkShell() {
           setRejoinCandidate(joined);
           setActiveTab('online');
         } catch (err) {
-          setLobbyError(
-            err instanceof Error ? err.message : 'Unable to join invited room.'
-          );
+          setLobbyError(formatJoinError(err, 'Unable to join invited room.'));
         } finally {
           setLobbyBusy(null);
           setPendingInvite(null);
@@ -266,6 +285,7 @@ function LudoLinkShell() {
   const handleQuickInviteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!authUser || !pendingInvite) return;
+    const targetRoom = pendingInvite;
     const clean = quickName.trim().slice(0, 40) || 'Player';
     const nextProfile: UserProfile = {
       uid: authUser.uid,
@@ -274,11 +294,12 @@ function LudoLinkShell() {
     };
     setLobbyBusy('join');
     setLobbyError(null);
+    autoAttemptedRef.current = true;
     try {
       await saveUserProfile(nextProfile);
+      const joined = await joinLudoRoom(targetRoom, nextProfile);
       setProfile(nextProfile);
       setNeedsInviteProfileSetup(false);
-      const joined = await joinLudoRoom(pendingInvite, nextProfile);
       setRoomCodeState(joined);
       setRejoinCandidate(joined);
       setPendingInvite(null);
@@ -292,7 +313,7 @@ function LudoLinkShell() {
       }
     } catch (err) {
       setLobbyError(
-        err instanceof Error ? err.message : 'Unable to save profile and join room.'
+        formatJoinError(err, 'Unable to save profile and join room.')
       );
     } finally {
       setLobbyBusy(null);

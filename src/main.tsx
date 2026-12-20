@@ -10,7 +10,12 @@ if (import.meta.env.PROD) {
     .getRegistrations()
     .then((registrations) => {
       registrations.forEach((reg) => {
-        if (reg.active?.scriptURL.includes('dev-sw')) {
+        const scriptUrl =
+          reg.active?.scriptURL ||
+          reg.waiting?.scriptURL ||
+          reg.installing?.scriptURL ||
+          '';
+        if (scriptUrl.includes('dev-sw')) {
           reg.unregister().catch(() => {});
         }
       });

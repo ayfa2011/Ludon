@@ -601,7 +601,9 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     });
   }, [room, activeSeatColors]);
 
-  const inviteUrl = `${window.location.origin}/?room=${roomCode}`;
+  const baseUrl = window.location.href.split('?')[0].split('#')[0];
+  const isPrivateDevPreview = window.location.hostname.startsWith('ais-dev-');
+  const inviteUrl = `${baseUrl}?room=${roomCode}`;
   const whatsappShareUrl = `https://wa.me/?text=${encodeURIComponent(
     `Join my Ludo Link game!\nRoom Code: ${roomCode}\nTap here to join directly: ${inviteUrl}`
   )}`;
@@ -848,6 +850,11 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                 <span>Invite on WhatsApp</span>
               </a>
             </div>
+            {isPrivateDevPreview && (
+              <p className="text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                Note: You are currently on a private preview link (<code>ais-dev-...</code>). Friends can only open links from your <strong>Shared / Published</strong> app URL.
+              </p>
+            )}
           </div>
 
           {/* Seated Players List */}
