@@ -3,10 +3,8 @@ import {
   ArrowRight,
   Camera,
   Dices,
-  DoorOpen,
   ExternalLink,
   Moon,
-  PlusCircle,
   RotateCcw,
   Settings,
   Sun,
@@ -91,6 +89,7 @@ function LudoLinkShell() {
   const [pendingInvite, setPendingInvite] = useState<string | null>(readInitialInviteCode);
 
   const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [showJoinForm, setShowJoinForm] = useState(false);
   const [lobbyError, setLobbyError] = useState<string | null>(null);
   const [lobbyBusy, setLobbyBusy] = useState<'create' | 'join' | null>(null);
 
@@ -783,85 +782,108 @@ function LudoLinkShell() {
                     </div>
                   )}
 
-                  {/* Primary Open Screen: Create Ludo & Join Ludo */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    {/* Create Ludo Card */}
-                    <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col justify-between gap-6">
-                      <div className="space-y-3">
-                        <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400 flex items-center justify-center">
-                          <PlusCircle className="w-6 h-6" />
-                        </div>
-                        <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                          Create Ludo
-                        </h2>
-                        <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                          Open a new Ludo board for 2 to 4 players, generate a 6-character Room Code, and share it directly on WhatsApp.
-                        </p>
-                      </div>
-
+                  {/* Primary Open Screen: Minimalist Logo Buttons for Create Ludo & Join Ludo */}
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-2 gap-3.5">
+                      {/* Create Ludo Logo Button */}
                       <button
                         type="button"
                         disabled={lobbyBusy !== null}
                         onClick={handleCreateLudo}
-                        className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 active:scale-[0.98] transition-all whitespace-nowrap"
+                        className="group rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-400 dark:hover:border-slate-600 hover:bg-slate-50/70 dark:hover:bg-slate-800/70 disabled:opacity-50 p-5 sm:p-6 flex flex-col items-center justify-center gap-3 active:scale-[0.98] transition-all cursor-pointer"
                       >
-                        <PlusCircle className="w-4 h-4 shrink-0" />
-                        <span>
-                          {lobbyBusy === 'create' ? 'Creating Room...' : 'Create Ludo'}
+                        <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-slate-900 dark:bg-emerald-600 text-white flex items-center justify-center transition-transform duration-150 group-hover:scale-105">
+                          <svg viewBox="0 0 48 48" className="w-9 h-9" fill="none" aria-hidden="true">
+                            {/* Minimal 4-quadrant Ludo board icon */}
+                            <rect x="6" y="6" width="16" height="16" rx="4" stroke="currentColor" strokeWidth="2.5" />
+                            <rect x="26" y="6" width="16" height="16" rx="4" stroke="currentColor" strokeWidth="2.5" opacity="0.55" />
+                            <rect x="6" y="26" width="16" height="16" rx="4" stroke="currentColor" strokeWidth="2.5" opacity="0.55" />
+                            <rect x="26" y="26" width="16" height="16" rx="4" stroke="currentColor" strokeWidth="2.5" />
+                            <circle cx="24" cy="24" r="7.5" fill="currentColor" />
+                            <path
+                              d="M24 20.5v7M20.5 24h7"
+                              stroke="#0f172a"
+                              strokeWidth="2.4"
+                              strokeLinecap="round"
+                            />
+                          </svg>
+                        </div>
+                        <span className="text-sm font-semibold text-slate-900 dark:text-white tracking-tight whitespace-nowrap">
+                          {lobbyBusy === 'create' ? 'Creating...' : 'Create Ludo'}
                         </span>
                       </button>
-                    </section>
 
-                    {/* Join Ludo Card */}
-                    <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col justify-between gap-6">
-                      <div className="space-y-3">
-                        <div className="w-12 h-12 rounded-2xl bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-400 flex items-center justify-center">
-                          <DoorOpen className="w-6 h-6" />
+                      {/* Join Ludo Logo Button */}
+                      <button
+                        type="button"
+                        disabled={lobbyBusy !== null}
+                        onClick={() => {
+                          setShowJoinForm(true);
+                          setLobbyError(null);
+                          window.setTimeout(() => joinInputRef.current?.focus(), 60);
+                        }}
+                        className={`group rounded-2xl border bg-white dark:bg-slate-900 hover:bg-slate-50/70 dark:hover:bg-slate-800/70 disabled:opacity-50 p-5 sm:p-6 flex flex-col items-center justify-center gap-3 active:scale-[0.98] transition-all cursor-pointer ${
+                          showJoinForm
+                            ? 'border-slate-900 dark:border-emerald-500 ring-1 ring-slate-900/15 dark:ring-emerald-500/25'
+                            : 'border-slate-200 dark:border-slate-800 hover:border-slate-400 dark:hover:border-slate-600'
+                        }`}
+                      >
+                        <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white border border-slate-200/80 dark:border-slate-700 flex items-center justify-center transition-transform duration-150 group-hover:scale-105">
+                          <svg viewBox="0 0 48 48" className="w-9 h-9" fill="none" aria-hidden="true">
+                            {/* Minimal die + entry arrow */}
+                            <rect x="7" y="8" width="26" height="26" rx="6" stroke="currentColor" strokeWidth="2.5" />
+                            <circle cx="15" cy="16" r="2.2" fill="currentColor" />
+                            <circle cx="25" cy="16" r="2.2" fill="currentColor" />
+                            <circle cx="20" cy="21" r="2.2" fill="#10b981" />
+                            <circle cx="15" cy="26" r="2.2" fill="currentColor" />
+                            <circle cx="25" cy="26" r="2.2" fill="currentColor" />
+                            <circle cx="34" cy="34" r="9" className="fill-slate-900 dark:fill-emerald-600" />
+                            <path
+                              d="M30.5 34h7M34.5 31l3 3-3 3"
+                              stroke="#ffffff"
+                              strokeWidth="2.2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
                         </div>
-                        <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+                        <span className="text-sm font-semibold text-slate-900 dark:text-white tracking-tight whitespace-nowrap">
                           Join Ludo
-                        </h2>
-                        <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                          Enter the 6-character Room ID shared by your friend to jump straight onto the Ludo board.
-                        </p>
-                      </div>
+                        </span>
+                      </button>
+                    </div>
 
-                      <form onSubmit={handleJoinLudo} className="space-y-3">
-                        <label
-                          htmlFor="room-id-input"
-                          className="block text-xs font-semibold text-slate-500 dark:text-slate-400"
+                    {(showJoinForm || joinCodeInput.length > 0) && (
+                      <form
+                        onSubmit={handleJoinLudo}
+                        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 flex items-center gap-2"
+                      >
+                        <input
+                          ref={joinInputRef}
+                          id="room-id-input"
+                          type="text"
+                          maxLength={6}
+                          value={joinCodeInput}
+                          onChange={(e) =>
+                            setJoinCodeInput(e.target.value.toUpperCase())
+                          }
+                          placeholder="Room Code (e.g. K7M9P2)"
+                          aria-label="Enter 6-character Room ID"
+                          className="min-h-[42px] flex-1 min-w-0 px-3.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono-tabular font-bold uppercase tracking-widest text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-emerald-600"
+                        />
+                        <button
+                          type="submit"
+                          disabled={
+                            lobbyBusy !== null ||
+                            joinCodeInput.trim().length !== 6
+                          }
+                          className="min-h-[42px] px-4 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                         >
-                          Enter Room ID
-                        </label>
-                        <div className="flex items-center gap-2.5">
-                          <input
-                            ref={joinInputRef}
-                            id="room-id-input"
-                            type="text"
-                            maxLength={6}
-                            value={joinCodeInput}
-                            onChange={(e) =>
-                              setJoinCodeInput(e.target.value.toUpperCase())
-                            }
-                            placeholder="e.g. K7M9P2"
-                            className="min-h-[48px] flex-1 px-4 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-base font-mono-tabular font-bold uppercase tracking-widest text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                          />
-                          <button
-                            type="submit"
-                            disabled={
-                              lobbyBusy !== null ||
-                              joinCodeInput.trim().length !== 6
-                            }
-                            className="min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
-                          >
-                            <span>
-                              {lobbyBusy === 'join' ? 'Joining...' : 'Join Ludo'}
-                            </span>
-                            <ArrowRight className="w-4 h-4" />
-                          </button>
-                        </div>
+                          <span>{lobbyBusy === 'join' ? 'Joining...' : 'Join'}</span>
+                          <ArrowRight className="w-4 h-4" />
+                        </button>
                       </form>
-                    </section>
+                    )}
                   </div>
                 </div>
               )}
