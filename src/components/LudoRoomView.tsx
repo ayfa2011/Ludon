@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Camera,
   Check,
   Copy,
   Crown,
@@ -11,7 +12,9 @@ import {
   Plus,
   RotateCcw,
   ShieldAlert,
+  Sparkles,
   Unlock,
+  UserCog,
   UserX,
   Users,
   Volume2,
@@ -29,6 +32,7 @@ import {
 import { db } from '../firebase';
 import {
   closeLudoRoom,
+  compressAvatarFile,
   kickOrLeaveRoom,
   sendRoomReaction,
   setActiveRoomCode,
@@ -58,6 +62,7 @@ import {
 } from '../utils/ludoEngine';
 import {
   playCaptureSound,
+  playCoinHomeSound,
   playDiceSound,
   playMoveSound,
   playReactionSound,
@@ -71,6 +76,7 @@ interface LudoRoomViewProps {
   currentUser: UserProfile;
   soundEnabled: boolean;
   onToggleSound: () => void;
+  onUpdateProfile: (next: UserProfile) => Promise<void>;
   onExitRoom: () => void;
 }
 
@@ -166,6 +172,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   currentUser,
   soundEnabled,
   onToggleSound,
+  onUpdateProfile,
   onExitRoom,
 }) => {
   const [room, setRoom] = useState<LudoRoomDoc | null>(null);
@@ -174,10 +181,18 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [isRollingAnim, setIsRollingAnim] = useState(false);
+  const [rollingFace, setRollingFace] = useState<number>(1);
+  const [diceRollKey, setDiceRollKey] = useState<number>(0);
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
   const [secondsLeft, setSecondsLeft] = useState<number>(25);
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
   const [showEndGameConfirm, setShowEndGameConfirm] = useState(false);
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [draftName, setDraftName] = useState(currentUser.displayName);
+  const [draftAvatar, setDraftAvatar] = useState(currentUser.avatarData);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const profilePhotoInputRef = useRef<HTMLInputElement | null>(null);
   const [quickEmojis, setQuickEmojis] = useState<string[]>(() => loadQuickEmojis());
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [customEmojiInput, setCustomEmojiInput] = useState('');
@@ -195,6 +210,12 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     topPct: number;
     leftPct: number;
   } | null>(null);
+  const [homeCelebration, setHomeCelebration] = useState<{
+    id: string;
+    headline: string;
+    subtitle: string;
+    color: PlayerColor;
+  } | null>(null);
 
   const prevEventRef = useRef<string>('');
   const prevRoundStateRef = useRef<string>('');
@@ -211,11 +232,19 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   const timeoutAttemptRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
   const animTimerRef = useRef<number | null>(null);
   const animSeqRef = useRef<number>(0);
+  const diceIntervalRef = useRef<number | null>(null);
+  const diceEndTimerRef = useRef<number | null>(null);
+  const lastLocalRollAtRef = useRef<number>(0);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
+  const membersMapRef = useRef<Record<string, RoomMember>>(membersMap);
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
+
+  useEffect(() => {
+    membersMapRef.current = membersMap;
+  }, [membersMap]);
 
   useEffect(() => {
     const handleGesture = () => {
@@ -233,7 +262,36 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     }
   }, []);
 
-  useEffect(() => () => clearStepAnimation(), [clearStepAnimation]);
+  useEffect(() => () => {
+    clearStepAnimation();
+    if (diceIntervalRef.current !== null) window.clearInterval(diceIntervalRef.current);
+    if (diceEndTimerRef.current !== null) window.clearTimeout(diceEndTimerRef.current);
+  }, [clearStepAnimation]);
+
+  const startDiceRollAnim = useCallback((durationMs = 660) => {
+    if (diceIntervalRef.current !== null) window.clearInterval(diceIntervalRef.current);
+    if (diceEndTimerRef.current !== null) window.clearTimeout(diceEndTimerRef.current);
+
+    setDiceRollKey((k) => k + 1);
+    setIsRollingAnim(true);
+    setRollingFace(Math.floor(Math.random() * 6) + 1);
+
+    diceIntervalRef.current = window.setInterval(() => {
+      setRollingFace((prev) => {
+        const next = Math.floor(Math.random() * 6) + 1;
+        return next === prev ? (next % 6) + 1 : next;
+      });
+    }, 68);
+
+    diceEndTimerRef.current = window.setTimeout(() => {
+      if (diceIntervalRef.current !== null) {
+        window.clearInterval(diceIntervalRef.current);
+        diceIntervalRef.current = null;
+      }
+      diceEndTimerRef.current = null;
+      setIsRollingAnim(false);
+    }, durationMs);
+  }, []);
 
   // Subscribe to room document
   useEffect(() => {
@@ -369,6 +427,28 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                       playCaptureSound(soundEnabledRef.current);
                     } else if (reachedRoundOver) {
                       playWinSound(soundEnabledRef.current);
+                    } else if (moved!.to === 56 && moved!.from !== 56) {
+                      const finishedCount = (finalTokens[moved!.color] ?? []).filter(
+                        (p) => p === 56
+                      ).length;
+                      const headline =
+                        finishedCount === 1
+                          ? 'Good Job!'
+                          : finishedCount === 2
+                          ? 'Great Job!'
+                          : finishedCount === 3
+                          ? 'Awesome!'
+                          : 'Finished!';
+                      const moverName =
+                        membersMapRef.current[data.seats[moved!.color] ?? '']?.displayName ||
+                        COLOR_LABELS[moved!.color];
+                      setHomeCelebration({
+                        id: `${Date.now()}-${moved!.color}-${finishedCount}`,
+                        headline,
+                        subtitle: `${moverName} · ${finishedCount}/4 Home`,
+                        color: moved!.color,
+                      });
+                      playCoinHomeSound(soundEnabledRef.current, finishedCount);
                     }
                   }, hadCapture ? 130 : 80);
                 }
@@ -392,8 +472,10 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               }
             } else if (prevEvent && prevEvent !== data.lastEvent) {
               const ev = data.lastEvent.toLowerCase();
-              if (ev.includes('rolled')) {
+              const isRecentLocalRoll = Date.now() - lastLocalRollAtRef.current < 1600;
+              if (ev.includes('rolled') && !isRecentLocalRoll) {
                 playDiceSound(soundOn);
+                startDiceRollAnim(640);
               }
             }
           }
@@ -415,7 +497,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       clearStepAnimation();
       unsub();
     };
-  }, [roomCode, currentUser.uid, clearStepAnimation]);
+  }, [roomCode, currentUser.uid, clearStepAnimation, startDiceRollAnim]);
 
   // Subscribe to room members
   useEffect(() => {
@@ -489,9 +571,15 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
 
   useEffect(() => {
     if (!swordSlash) return;
-    const timer = window.setTimeout(() => setSwordSlash(null), 780);
+    const timer = window.setTimeout(() => setSwordSlash(null), 2100);
     return () => window.clearTimeout(timer);
   }, [swordSlash]);
+
+  useEffect(() => {
+    if (!homeCelebration) return;
+    const timer = window.setTimeout(() => setHomeCelebration(null), 2250);
+    return () => window.clearTimeout(timer);
+  }, [homeCelebration]);
 
   const isHost = room?.hostUid === currentUser.uid;
   const myColor = useMemo(() => {
@@ -588,13 +676,13 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
 
       setActionError(null);
       if (!isAuto) {
+        lastLocalRollAtRef.current = Date.now();
         playDiceSound(soundEnabledRef.current);
-        setIsRollingAnim(true);
+        startDiceRollAnim(660);
       }
 
       const executeRoll = async () => {
         const rolled = Math.floor(Math.random() * 6) + 1;
-        setIsRollingAnim(false);
 
         const turnUid = room.seats[room.turnColor];
         const playerName = getPlayerName(turnUid, room.turnColor);
@@ -641,14 +729,16 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           return;
         }
 
-        if (isAuto) {
+        if (isAuto || legal.length === 1) {
           const autoTokenId =
-            pickBestMoveTokenId(
-              room.tokens,
-              room.turnColor,
-              rolled,
-              room.captures
-            ) ?? legal[0];
+            legal.length === 1
+              ? legal[0]
+              : pickBestMoveTokenId(
+                  room.tokens,
+                  room.turnColor,
+                  rolled,
+                  room.captures
+                ) ?? legal[0];
           const resolution = resolveLudoMove({
             tokens: room.tokens,
             captures: room.captures,
@@ -671,7 +761,9 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               awaitingMove: false,
               consecutiveSixes: resolution.nextConsecutiveSixes,
               turnDeadlineMs: Date.now() + TURN_DURATION_MS,
-              lastEvent: `Timeout auto-move: ${resolution.eventText}`,
+              lastEvent: isAuto
+                ? `Timeout auto-move: ${resolution.eventText}`
+                : resolution.eventText,
             });
           }
           return;
@@ -697,15 +789,19 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       } else {
         window.setTimeout(() => {
           executeRoll().catch((err) => {
+            if (diceIntervalRef.current !== null) {
+              window.clearInterval(diceIntervalRef.current);
+              diceIntervalRef.current = null;
+            }
             setIsRollingAnim(false);
             setActionError(
               err instanceof Error ? err.message : 'Failed to roll dice.'
             );
           });
-        }, 220);
+        }, 640);
       }
     },
-    [room, isMyTurn, isRollingAnim, isAnimatingMove, getPlayerName]
+    [room, isMyTurn, isRollingAnim, isAnimatingMove, getPlayerName, startDiceRollAnim]
   );
 
   // 25s Turn Timer + Auto-Move on Expiry (staggered fallback for ALL active players, even if Host is AFK)
@@ -1382,7 +1478,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               );
             })}
 
-            {/* Sword Slash Hit Animation on Captured Coin */}
+            {/* Sword Slash & Planted Strike Animation on Captured Coin */}
             {swordSlash && (
               <div
                 key={swordSlash.id}
@@ -1391,26 +1487,26 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                   top: `${swordSlash.topPct}%`,
                   left: `${swordSlash.leftPct}%`,
                 }}
-                className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-50 w-[26%] h-[26%]"
+                className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-50 w-[38%] h-[38%]"
               >
-                {/* Impact flash ring */}
-                <div className="absolute top-1/2 left-1/2 w-[56%] h-[56%] rounded-full border-[3px] border-rose-500 bg-amber-300/45 shadow-[0_0_24px_rgba(244,63,94,0.85)] animate-ludo-slash-flash" />
+                {/* Impact flash ring where blade pierces the board */}
+                <div className="absolute top-1/2 left-1/2 w-[50%] h-[50%] rounded-full border-[4px] border-rose-500 bg-amber-300/45 shadow-[0_0_28px_rgba(244,63,94,0.9)] animate-ludo-slash-flash" />
 
                 {/* Glowing curved slash arc */}
                 <svg
                   viewBox="0 0 120 120"
-                  className="absolute inset-0 w-full h-full overflow-visible drop-shadow-[0_0_10px_rgba(255,255,255,0.95)]"
+                  className="absolute inset-0 w-full h-full overflow-visible drop-shadow-[0_0_12px_rgba(255,255,255,0.95)]"
                 >
                   <path
-                    d="M 14 22 Q 62 56 108 98"
+                    d="M 10 18 Q 60 56 110 100"
                     fill="none"
-                    stroke="rgba(244,63,94,0.85)"
-                    strokeWidth="12"
+                    stroke="rgba(244,63,94,0.88)"
+                    strokeWidth="13"
                     strokeLinecap="round"
                     className="animate-ludo-slash-arc"
                   />
                   <path
-                    d="M 14 22 Q 62 56 108 98"
+                    d="M 10 18 Q 60 56 110 100"
                     fill="none"
                     stroke="#ffffff"
                     strokeWidth="5"
@@ -1419,55 +1515,101 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                   />
                 </svg>
 
-                {/* Swinging Steel Sword */}
+                {/* Larger Steel Sword plunging downward and staying planted in the hit spot */}
                 <svg
                   viewBox="0 0 120 120"
-                  className="absolute top-1/2 left-1/2 w-[115%] h-[115%] overflow-visible drop-shadow-[0_6px_12px_rgba(0,0,0,0.45)] animate-ludo-sword-swing"
+                  style={{ transformOrigin: '50% 94%' }}
+                  className="absolute top-1/2 left-1/2 w-[112%] h-[112%] overflow-visible drop-shadow-[0_10px_16px_rgba(0,0,0,0.5)] animate-ludo-sword-swing"
                 >
-                  {/* Steel Blade */}
-                  <path
-                    d="M 60 6 L 67 66 L 60 72 L 53 66 Z"
-                    fill="#e2e8f0"
-                    stroke="#475569"
-                    strokeWidth="1.8"
-                  />
-                  {/* Blade Shine */}
-                  <path d="M 60 9 L 64.5 64 L 60 68 Z" fill="#ffffff" />
-                  {/* Gold Crossguard */}
-                  <rect
-                    x="44"
-                    y="69"
-                    width="32"
-                    height="7"
-                    rx="3.5"
-                    fill="#f59e0b"
-                    stroke="#92400e"
-                    strokeWidth="1.6"
-                  />
-                  {/* Wrapped Hilt */}
-                  <rect
-                    x="55"
-                    y="76"
-                    width="10"
-                    height="22"
-                    rx="3"
-                    fill="#7f1d1d"
-                    stroke="#450a0a"
-                    strokeWidth="1.6"
-                  />
                   {/* Pommel */}
                   <circle
                     cx="60"
-                    cy="101"
-                    r="5.5"
+                    cy="11"
+                    r="6.5"
                     fill="#fbbf24"
                     stroke="#92400e"
-                    strokeWidth="1.5"
+                    strokeWidth="1.8"
+                  />
+                  {/* Wrapped Hilt */}
+                  <rect
+                    x="54"
+                    y="16"
+                    width="12"
+                    height="24"
+                    rx="3.5"
+                    fill="#7f1d1d"
+                    stroke="#450a0a"
+                    strokeWidth="1.8"
+                  />
+                  {/* Grip wrap bands */}
+                  <path
+                    d="M54.5 23h11M54.5 29h11M54.5 35h11"
+                    stroke="#fbbf24"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    opacity="0.85"
+                  />
+                  {/* Gold Crossguard */}
+                  <rect
+                    x="40"
+                    y="38"
+                    width="40"
+                    height="8.5"
+                    rx="4"
+                    fill="#f59e0b"
+                    stroke="#92400e"
+                    strokeWidth="1.8"
+                  />
+                  {/* Gleaming Steel Blade pointing downward into the hit coin */}
+                  <path
+                    d="M 52 46 L 68 46 L 66 96 L 60 112 L 54 96 Z"
+                    fill="#e2e8f0"
+                    stroke="#334155"
+                    strokeWidth="2"
+                    strokeLinejoin="round"
+                  />
+                  {/* Blade Highlight / Edge Shine */}
+                  <path d="M 60 47 L 66 95 L 60 109 Z" fill="#ffffff" />
+                  {/* Center fuller groove */}
+                  <line
+                    x1="60"
+                    y1="50"
+                    x2="60"
+                    y2="92"
+                    stroke="#64748b"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
                   />
                 </svg>
               </div>
             )}
           </div>
+
+          {/* Coin Home Celebration Banner (1st, 2nd, 3rd, 4th coin) */}
+          {homeCelebration && (
+            <div
+              key={homeCelebration.id}
+              aria-live="polite"
+              className="pointer-events-none absolute top-1/2 left-1/2 z-50 flex flex-col items-center select-none"
+            >
+              <div className="absolute top-1/2 left-1/2 w-24 h-24 rounded-full border-4 border-amber-400/90 bg-amber-300/20 animate-ludo-home-ring" />
+              <div className="animate-ludo-home-burst flex flex-col items-center gap-1">
+                <div className="px-4 py-2 rounded-2xl bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-500 text-slate-900 shadow-[0_10px_28px_rgba(245,158,11,0.55)] border-2 border-white flex items-center gap-2 whitespace-nowrap">
+                  <Sparkles className="w-5 h-5 text-slate-900 shrink-0" />
+                  <span className="text-lg sm:text-xl font-black tracking-tight">
+                    {homeCelebration.headline}
+                  </span>
+                </div>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold text-white shadow-sm whitespace-nowrap ${
+                    COLOR_THEMES[homeCelebration.color].bg
+                  }`}
+                >
+                  {homeCelebration.subtitle}
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Floating Emoji Reaction Burst on Board */}
           {floatingEmoji && (
@@ -1583,6 +1725,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                 </svg>
 
                 <button
+                  key={isRollingAnim ? `rolling-${diceRollKey}` : `idle-${room.diceValue}`}
                   type="button"
                   disabled={!isMyTurn || room.awaitingMove || isRollingAnim || isAnimatingMove}
                   onClick={() => handleRollDice(false)}
@@ -1592,14 +1735,14 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                       ? 'Tap dice to roll'
                       : `Rolled ${room.diceValue}`
                   }
-                  className={`relative w-10 h-10 rounded-[9px] bg-slate-50 dark:bg-slate-800 flex items-center justify-center transition-transform duration-150 ${
+                  className={`relative w-10 h-10 rounded-[9px] bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 flex items-center justify-center shadow-xs transition-transform duration-150 ${
                     isMyTurn && !room.awaitingMove && !isRollingAnim && !isAnimatingMove
                       ? 'cursor-pointer hover:scale-105 active:scale-95'
                       : 'cursor-default'
-                  } ${isRollingAnim ? 'scale-110 rotate-12' : ''}`}
+                  } ${isRollingAnim ? 'animate-ludo-dice-roll shadow-md' : ''}`}
                 >
                   <svg viewBox="0 0 100 100" className="w-8 h-8">
-                    {(DIE_PIPS[room.diceValue] ?? DIE_PIPS[1]).map(([cx, cy], idx) => (
+                    {(DIE_PIPS[isRollingAnim ? rollingFace : room.diceValue] ?? DIE_PIPS[1]).map(([cx, cy], idx) => (
                       <circle
                         key={idx}
                         cx={cx}
@@ -1857,14 +2000,27 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         </section>
       </div>
 
-      {/* Bottom Footer Actions: End Game & Close / Leave Room */}
-      <div className="lg:col-span-12 flex flex-wrap items-center justify-center gap-2.5 pt-3 pb-4 border-t border-slate-200/70 dark:border-slate-800/70">
+      {/* Bottom Footer Actions: Profile Settings, End Game & Close / Leave Room */}
+      <div className="lg:col-span-12 flex flex-wrap items-center justify-center gap-2 pt-3 pb-4 border-t border-slate-200/70 dark:border-slate-800/70">
+        <button
+          type="button"
+          onClick={() => {
+            setDraftName(currentUser.displayName);
+            setDraftAvatar(currentUser.avatarData);
+            setProfileError(null);
+            setShowProfileModal(true);
+          }}
+          className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+        >
+          <UserCog className="w-3.5 h-3.5" />
+          <span>Profile Settings</span>
+        </button>
         {isHost && room.roundState === 'active' && (
           <button
             type="button"
             disabled={busy}
             onClick={() => setShowEndGameConfirm(true)}
-            className="min-h-[40px] px-4 py-2 rounded-xl border border-amber-200 dark:border-amber-900/60 text-xs font-semibold text-amber-700 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-amber-200 dark:border-amber-900/60 text-xs font-semibold text-amber-700 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
             <Flag className="w-3.5 h-3.5" />
             <span>End Game</span>
@@ -1880,7 +2036,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               handleLeaveOrClose();
             }
           }}
-          className="min-h-[40px] px-4 py-2 rounded-xl border border-rose-200 dark:border-rose-900/60 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+          className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-rose-200 dark:border-rose-900/60 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
         >
           <LogOut className="w-3.5 h-3.5" />
           <span>{isHost ? 'Close Room' : 'Leave Room'}</span>
@@ -2080,6 +2236,163 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {/* In-Game Profile Settings Modal */}
+      {showProfileModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+          onClick={() => !profileBusy && setShowProfileModal(false)}
+        >
+          <form
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const clean = draftName.trim();
+              if (!clean) {
+                setProfileError('Please enter your name.');
+                return;
+              }
+              setProfileBusy(true);
+              setProfileError(null);
+              try {
+                await onUpdateProfile({
+                  uid: currentUser.uid,
+                  displayName: clean,
+                  avatarData: draftAvatar,
+                });
+                setShowProfileModal(false);
+              } catch (err) {
+                setProfileError(
+                  err instanceof Error ? err.message : 'Unable to save profile.'
+                );
+              } finally {
+                setProfileBusy(false);
+              }
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white inline-flex items-center gap-2">
+                <UserCog className="w-4 h-4 text-slate-500" />
+                <span>Profile Settings</span>
+              </h2>
+              <button
+                type="button"
+                disabled={profileBusy}
+                onClick={() => setShowProfileModal(false)}
+                aria-label="Close profile settings"
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-4">
+              <div className="relative shrink-0">
+                {draftAvatar ? (
+                  <img
+                    src={draftAvatar}
+                    alt={draftName || 'Player'}
+                    className="w-16 h-16 rounded-full object-cover border-2 border-slate-200 dark:border-slate-700"
+                  />
+                ) : (
+                  <div className="w-16 h-16 rounded-full bg-slate-900 dark:bg-emerald-600 text-white text-xl font-bold flex items-center justify-center">
+                    {(draftName.trim()[0] || 'P').toUpperCase()}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={profilePhotoInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    setProfileError(null);
+                    try {
+                      const compressed = await compressAvatarFile(file);
+                      setDraftAvatar(compressed);
+                    } catch (err) {
+                      setProfileError(
+                        err instanceof Error ? err.message : 'Unable to load image.'
+                      );
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={profileBusy}
+                  onClick={() => profilePhotoInputRef.current?.click()}
+                  className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>{draftAvatar ? 'Change Photo' : 'Upload Photo'}</span>
+                </button>
+                {draftAvatar && (
+                  <button
+                    type="button"
+                    disabled={profileBusy}
+                    onClick={() => setDraftAvatar('')}
+                    className="min-h-[38px] px-2.5 rounded-xl text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="ingame-profile-name"
+                className="block text-xs font-semibold text-slate-600 dark:text-slate-300"
+              >
+                Player Name
+              </label>
+              <input
+                id="ingame-profile-name"
+                type="text"
+                maxLength={24}
+                value={draftName}
+                onChange={(e) => {
+                  setDraftName(e.target.value);
+                  if (profileError) setProfileError(null);
+                }}
+                placeholder="Enter your name"
+                className="w-full min-h-[42px] px-3.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-emerald-600"
+              />
+            </div>
+
+            {profileError && (
+              <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                {profileError}
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={profileBusy}
+                onClick={() => setShowProfileModal(false)}
+                className="min-h-[40px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={profileBusy || !draftName.trim()}
+                className="min-h-[40px] px-4 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+              >
+                {profileBusy ? 'Saving...' : 'Save Profile'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

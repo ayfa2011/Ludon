@@ -742,6 +742,7 @@ function LudoLinkShell() {
                   currentUser={profile}
                   soundEnabled={soundEnabled}
                   onToggleSound={() => setSoundEnabled((prev) => !prev)}
+                  onUpdateProfile={handleSaveProfile}
                   onExitRoom={() => {
                     setRoomCodeState(null);
                     setRejoinCandidate(getActiveRoomCode());

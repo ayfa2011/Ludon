@@ -75,23 +75,31 @@
 @keyframes ludo-sword-swing {
   0% {
     opacity: 0;
-    transform: translate(-50%, -50%) rotate(-125deg) scale(0.75);
+    transform: translate(-36%, -152%) rotate(16deg) scale(0.9);
   }
-  18% {
+  8% {
     opacity: 1;
-    transform: translate(-50%, -50%) rotate(-105deg) scale(1.05);
+    transform: translate(-42%, -132%) rotate(22deg) scale(1.12);
   }
-  44% {
+  16% {
     opacity: 1;
-    transform: translate(-50%, -50%) rotate(42deg) scale(1.12);
+    transform: translate(-50%, -94%) rotate(29deg) scale(1.06);
   }
-  68% {
-    opacity: 0.92;
-    transform: translate(-50%, -50%) rotate(56deg) scale(1.04);
+  21% {
+    opacity: 1;
+    transform: translate(-50%, -99%) rotate(27deg) scale(1.02);
+  }
+  26% {
+    opacity: 1;
+    transform: translate(-50%, -94%) rotate(28.5deg) scale(1.04);
+  }
+  78% {
+    opacity: 1;
+    transform: translate(-50%, -94%) rotate(28.5deg) scale(1.04);
   }
   100% {
     opacity: 0;
-    transform: translate(-50%, -50%) rotate(68deg) scale(0.95);
+    transform: translate(-50%, -98%) rotate(28.5deg) scale(0.98);
   }
 }
 
@@ -100,11 +108,15 @@
     opacity: 0;
     stroke-dashoffset: 180;
   }
-  20% {
+  14% {
     opacity: 1;
   }
-  52% {
+  32% {
     opacity: 1;
+    stroke-dashoffset: 0;
+  }
+  65% {
+    opacity: 0.7;
     stroke-dashoffset: 0;
   }
   100% {
@@ -118,40 +130,118 @@
     opacity: 0;
     transform: translate(-50%, -50%) scale(0.25);
   }
-  30% {
+  18% {
     opacity: 0.95;
-    transform: translate(-50%, -50%) scale(1.05);
+    transform: translate(-50%, -50%) scale(1.15);
+  }
+  65% {
+    opacity: 0.55;
+    transform: translate(-50%, -50%) scale(1.9);
   }
   100% {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(2.15);
+    transform: translate(-50%, -50%) scale(2.45);
   }
 }
 
 @keyframes ludo-board-shake {
   0%, 100% { transform: translate(0, 0); }
-  18% { transform: translate(-3px, 2px); }
-  36% { transform: translate(3px, -2px); }
-  54% { transform: translate(-2px, -1px); }
-  72% { transform: translate(2px, 1px); }
+  16% { transform: translate(-4px, 3px); }
+  32% { transform: translate(4px, -3px); }
+  48% { transform: translate(-3px, 2px); }
+  64% { transform: translate(3px, -1px); }
+  80% { transform: translate(-1px, 1px); }
 }
 
 .animate-ludo-sword-swing {
-  animation: ludo-sword-swing 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: ludo-sword-swing 2.05s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .animate-ludo-slash-arc {
   stroke-dasharray: 180;
   stroke-dashoffset: 180;
-  animation: ludo-slash-arc 0.56s ease-out 0.06s forwards;
+  animation: ludo-slash-arc 1.15s ease-out 0.08s forwards;
 }
 
 .animate-ludo-slash-flash {
-  animation: ludo-slash-flash 0.5s ease-out 0.14s forwards;
+  animation: ludo-slash-flash 1.1s ease-out 0.24s forwards;
 }
 
 .animate-ludo-board-shake {
-  animation: ludo-board-shake 0.28s ease-out 0.14s;
+  animation: ludo-board-shake 0.36s ease-out 0.24s;
+}
+
+@keyframes ludo-dice-tumble {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+  15% {
+    transform: translateY(-4px) rotate(110deg) scale(1.16);
+  }
+  32% {
+    transform: translateY(1px) rotate(225deg) scale(0.94);
+  }
+  50% {
+    transform: translateY(-5px) rotate(330deg) scale(1.14);
+  }
+  68% {
+    transform: translateY(1px) rotate(425deg) scale(0.96);
+  }
+  84% {
+    transform: translateY(-2px) rotate(352deg) scale(1.06);
+  }
+  100% {
+    transform: translateY(0) rotate(360deg) scale(1);
+  }
+}
+
+.animate-ludo-dice-roll {
+  animation: ludo-dice-tumble 0.66s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes ludo-home-burst {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -40%) scale(0.6);
+  }
+  12% {
+    opacity: 1;
+    transform: translate(-50%, -52%) scale(1.1);
+  }
+  22% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  72% {
+    opacity: 1;
+    transform: translate(-50%, -54%) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -78%) scale(1.04);
+  }
+}
+
+@keyframes ludo-home-ring {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.35);
+  }
+  25% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(2.4);
+  }
+}
+
+.animate-ludo-home-burst {
+  animation: ludo-home-burst 2.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-ludo-home-ring {
+  animation: ludo-home-ring 1.0s ease-out forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
