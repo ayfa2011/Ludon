@@ -232,6 +232,36 @@ export function computeNextProgress(
   return wrappedOffset === 51 ? 57 : wrappedOffset;
 }
 
+/**
+ * Generates the exact sequence of intermediate progress states for animating
+ * a token one square at a time from fromProgress to toProgress.
+ */
+export function computeProgressPath(
+  fromProgress: number,
+  toProgress: number,
+  hasCaptured: boolean
+): number[] {
+  if (fromProgress === toProgress) return [];
+  if (fromProgress === -1) {
+    return toProgress === 0 ? [0] : [toProgress];
+  }
+  if (toProgress === -1) {
+    return [-1];
+  }
+
+  const steps: number[] = [];
+  let cur: number | null = fromProgress;
+  for (let i = 0; i < 12; i++) {
+    cur = computeNextProgress(cur, 1, hasCaptured);
+    if (cur === null) break;
+    steps.push(cur);
+    if (cur === toProgress) return steps;
+  }
+
+  // Safe fallback if a client jumped across multiple turns (e.g. reconnect)
+  return [toProgress];
+}
+
 export function getLegalTokenIds(
   tokens: Record<PlayerColor, number[]>,
   color: PlayerColor,

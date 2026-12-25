@@ -41,6 +41,119 @@
   scrollbar-width: none;
 }
 
+@keyframes ludo-reaction-fade {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -40%) scale(0.62);
+  }
+  12% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.16);
+  }
+  22% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  42% {
+    opacity: 0.96;
+    transform: translate(-50%, -54%) scale(1);
+  }
+  72% {
+    opacity: 0.5;
+    transform: translate(-50%, -74%) scale(1.04);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -94%) scale(1.08);
+  }
+}
+
+.animate-ludo-reaction {
+  animation: ludo-reaction-fade 3.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes ludo-sword-swing {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) rotate(-125deg) scale(0.75);
+  }
+  18% {
+    opacity: 1;
+    transform: translate(-50%, -50%) rotate(-105deg) scale(1.05);
+  }
+  44% {
+    opacity: 1;
+    transform: translate(-50%, -50%) rotate(42deg) scale(1.12);
+  }
+  68% {
+    opacity: 0.92;
+    transform: translate(-50%, -50%) rotate(56deg) scale(1.04);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) rotate(68deg) scale(0.95);
+  }
+}
+
+@keyframes ludo-slash-arc {
+  0% {
+    opacity: 0;
+    stroke-dashoffset: 180;
+  }
+  20% {
+    opacity: 1;
+  }
+  52% {
+    opacity: 1;
+    stroke-dashoffset: 0;
+  }
+  100% {
+    opacity: 0;
+    stroke-dashoffset: -120;
+  }
+}
+
+@keyframes ludo-slash-flash {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.25);
+  }
+  30% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) scale(1.05);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(2.15);
+  }
+}
+
+@keyframes ludo-board-shake {
+  0%, 100% { transform: translate(0, 0); }
+  18% { transform: translate(-3px, 2px); }
+  36% { transform: translate(3px, -2px); }
+  54% { transform: translate(-2px, -1px); }
+  72% { transform: translate(2px, 1px); }
+}
+
+.animate-ludo-sword-swing {
+  animation: ludo-sword-swing 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-ludo-slash-arc {
+  stroke-dasharray: 180;
+  stroke-dashoffset: 180;
+  animation: ludo-slash-arc 0.56s ease-out 0.06s forwards;
+}
+
+.animate-ludo-slash-flash {
+  animation: ludo-slash-flash 0.5s ease-out 0.14s forwards;
+}
+
+.animate-ludo-board-shake {
+  animation: ludo-board-shake 0.28s ease-out 0.14s;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

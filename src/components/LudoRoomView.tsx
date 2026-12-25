@@ -2,23 +2,21 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Check,
-  Clock,
   Copy,
   Crown,
-  Dices,
   Flag,
   Lock,
   LogOut,
-  MessageCircle,
   Play,
+  Plus,
   RotateCcw,
-  Send,
   ShieldAlert,
   Unlock,
   UserX,
   Users,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import {
   collection,
@@ -49,6 +47,7 @@ import {
   COLOR_LABELS,
   COLOR_THEMES,
   computeFinalPlacements,
+  computeProgressPath,
   getLegalTokenIds,
   getNextActiveColor,
   getTokenBoardPosition,
@@ -63,6 +62,7 @@ import {
   playMoveSound,
   playReactionSound,
   playWinSound,
+  unlockAudio,
 } from '../utils/soundFx';
 import { WinnerFireworks } from './WinnerFireworks';
 
@@ -108,9 +108,58 @@ const DIE_PIPS: Record<number, [number, number][]> = {
   ],
 };
 
-const QUICK_EMOJIS = ['👏', '🔥', '😂', '😮', '🎉', '😭'];
+const DEFAULT_QUICK_EMOJIS = ['👏', '🔥', '😂', '😮', '🎉', '😭'];
+
+const EMOJI_LIBRARY = [
+  '😎', '🥳', '😡', '🤣', '👍', '👎',
+  '❤️', '🙏', '😱', '🤔', '🎯', '🏆',
+  '💣', '😴', '🚀', '✨', '😅', '💪',
+  '👑', '🤝', '😜', '🙄', '🫡', '😍',
+];
+
+const QUICK_EMOJIS_STORAGE_KEY = 'ludo_quick_emojis_v1';
+const MAX_QUICK_EMOJIS = 12;
+
+function loadQuickEmojis(): string[] {
+  try {
+    const raw = window.localStorage.getItem(QUICK_EMOJIS_STORAGE_KEY);
+    if (!raw) return DEFAULT_QUICK_EMOJIS;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const cleaned = parsed
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => x.trim())
+        .slice(0, MAX_QUICK_EMOJIS);
+      if (cleaned.length > 0) return Array.from(new Set(cleaned));
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return DEFAULT_QUICK_EMOJIS;
+}
+
+function saveQuickEmojis(list: string[]) {
+  try {
+    window.localStorage.setItem(QUICK_EMOJIS_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage write errors
+  }
+}
 
 const PLACEMENT_LABELS = ['1st Place', '2nd Place', '3rd Place', '4th Place'];
+
+const STEP_HOP_MS = 165;
+
+function cloneTokens(
+  tokens: Record<PlayerColor, number[]>
+): Record<PlayerColor, number[]> {
+  return {
+    red: [...(tokens.red ?? [-1, -1, -1, -1])],
+    green: [...(tokens.green ?? [-1, -1, -1, -1])],
+    yellow: [...(tokens.yellow ?? [-1, -1, -1, -1])],
+    blue: [...(tokens.blue ?? [-1, -1, -1, -1])],
+  };
+}
 
 export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   roomCode,
@@ -121,71 +170,240 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
 }) => {
   const [room, setRoom] = useState<LudoRoomDoc | null>(null);
   const [membersMap, setMembersMap] = useState<Record<string, RoomMember>>({});
-  const [reactions, setReactions] = useState<RoomReaction[]>([]);
   const [roomNotice, setRoomNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [isRollingAnim, setIsRollingAnim] = useState(false);
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
-  const [chatDraft, setChatDraft] = useState('');
   const [secondsLeft, setSecondsLeft] = useState<number>(25);
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
   const [showEndGameConfirm, setShowEndGameConfirm] = useState(false);
+  const [quickEmojis, setQuickEmojis] = useState<string[]>(() => loadQuickEmojis());
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [customEmojiInput, setCustomEmojiInput] = useState('');
+  const [emojiPickerError, setEmojiPickerError] = useState<string | null>(null);
+  const [displayedTokens, setDisplayedTokens] = useState<Record<PlayerColor, number[]> | null>(null);
+  const [hoppingToken, setHoppingToken] = useState<{ color: PlayerColor; id: number } | null>(null);
+  const [isAnimatingMove, setIsAnimatingMove] = useState(false);
   const [floatingEmoji, setFloatingEmoji] = useState<{
     id: string;
     emoji: string;
     sender: string;
   } | null>(null);
+  const [swordSlash, setSwordSlash] = useState<{
+    id: string;
+    topPct: number;
+    leftPct: number;
+  } | null>(null);
 
   const prevEventRef = useRef<string>('');
   const prevRoundStateRef = useRef<string>('');
+  const prevRoundNumberRef = useRef<number>(0);
+  const prevTokensRef = useRef<Record<PlayerColor, number[]> | null>(null);
+  const prevCapturesRef = useRef<Record<PlayerColor, number>>({
+    red: 0,
+    green: 0,
+    yellow: 0,
+    blue: 0,
+  });
   const prevReactionIdRef = useRef<string>('');
-  const timeoutLockRef = useRef<string>('');
+  const reactionsInitializedRef = useRef<boolean>(false);
+  const timeoutAttemptRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  const animTimerRef = useRef<number | null>(null);
+  const animSeqRef = useRef<number>(0);
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    const handleGesture = () => {
+      if (soundEnabledRef.current) unlockAudio();
+    };
+    window.addEventListener('pointerdown', handleGesture, { passive: true, once: true });
+    return () => window.removeEventListener('pointerdown', handleGesture);
+  }, []);
+
+  const clearStepAnimation = useCallback(() => {
+    animSeqRef.current += 1;
+    if (animTimerRef.current !== null) {
+      window.clearTimeout(animTimerRef.current);
+      animTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearStepAnimation(), [clearStepAnimation]);
 
   // Subscribe to room document
   useEffect(() => {
     setRoomNotice(null);
     setActionError(null);
+    prevTokensRef.current = null;
+    prevRoundStateRef.current = '';
+    prevRoundNumberRef.current = 0;
+    prevEventRef.current = '';
+
     const unsub = onSnapshot(
       doc(db, 'rooms', roomCode),
       (snap) => {
         if (!snap.exists()) {
+          clearStepAnimation();
+          setIsAnimatingMove(false);
+          setHoppingToken(null);
           setActiveRoomCode(null);
           setRoom(null);
+          setDisplayedTokens(null);
           setRoomNotice('This Ludo room no longer exists.');
           return;
         }
         const data = snap.data() as LudoRoomDoc;
         if (data.status === 'closed') {
+          clearStepAnimation();
+          setIsAnimatingMove(false);
+          setHoppingToken(null);
           setActiveRoomCode(null);
           setRoom(data);
+          setDisplayedTokens(cloneTokens(data.tokens));
           setRoomNotice('The host has closed this Ludo room.');
           return;
         }
         if (!data.memberUids.includes(currentUser.uid)) {
+          clearStepAnimation();
+          setIsAnimatingMove(false);
+          setHoppingToken(null);
           setActiveRoomCode(null);
           setRoom(null);
+          setDisplayedTokens(null);
           setRoomNotice('You are no longer seated in this room.');
           return;
         }
 
-        // Play contextual sound cues on remote/local state changes
-        if (prevRoundStateRef.current && prevRoundStateRef.current !== data.roundState) {
-          if (data.roundState === 'round_over') {
-            playWinSound(soundEnabled);
+        const soundOn = soundEnabledRef.current;
+        const prevTokens = prevTokensRef.current;
+        const prevRoundState = prevRoundStateRef.current;
+        const prevRoundNumber = prevRoundNumberRef.current;
+        const prevEvent = prevEventRef.current;
+        const prevCaptures = prevCapturesRef.current;
+
+        const isResetOrFirst =
+          !prevTokens ||
+          data.roundState === 'lobby' ||
+          (prevRoundNumber !== 0 && prevRoundNumber !== data.roundNumber) ||
+          (prevRoundState !== 'active' && data.roundState === 'active');
+
+        if (isResetOrFirst) {
+          clearStepAnimation();
+          setDisplayedTokens(cloneTokens(data.tokens));
+          setHoppingToken(null);
+          setIsAnimatingMove(false);
+        } else {
+          // Detect forward coin movement and any captured coins
+          let moved: { color: PlayerColor; id: number; from: number; to: number } | null = null;
+          let hadCapture = false;
+          let capturedHit: { id: string; topPct: number; leftPct: number } | null = null;
+
+          for (const color of PLAYER_ORDER) {
+            const oldArr = prevTokens[color] ?? [];
+            const newArr = data.tokens[color] ?? [];
+            for (let id = 0; id < 4; id++) {
+              const from = oldArr[id] ?? -1;
+              const to = newArr[id] ?? -1;
+              if (from !== to) {
+                if (to === -1 && from !== -1) {
+                  hadCapture = true;
+                  const hitPos = getTokenBoardPosition(color, id, from);
+                  capturedHit = {
+                    id: `${Date.now()}-${color}-${id}`,
+                    topPct: (hitPos.row / 15) * 100,
+                    leftPct: (hitPos.col / 15) * 100,
+                  };
+                } else if (to !== -1 && !moved) {
+                  moved = { color, id, from, to };
+                }
+              }
+            }
           }
-        } else if (prevEventRef.current && prevEventRef.current !== data.lastEvent) {
-          const ev = data.lastEvent.toLowerCase();
-          if (ev.includes('captured')) {
-            playCaptureSound(soundEnabled);
-          } else if (ev.includes('rolled')) {
-            playDiceSound(soundEnabled);
-          } else if (data.roundState === 'active') {
-            playMoveSound(soundEnabled);
+
+          if (moved) {
+            clearStepAnimation();
+            const mySeq = animSeqRef.current;
+            const hasCapturedBeforeMove = (prevCaptures[moved.color] ?? 0) >= 1;
+            const steps = computeProgressPath(
+              moved.from,
+              moved.to,
+              hasCapturedBeforeMove
+            );
+
+            if (steps.length > 0) {
+              const working = cloneTokens(prevTokens);
+              const finalTokens = cloneTokens(data.tokens);
+              const reachedRoundOver =
+                prevRoundState !== data.roundState && data.roundState === 'round_over';
+
+              setIsAnimatingMove(true);
+              setHoppingToken({ color: moved.color, id: moved.id });
+
+              const advanceStep = (idx: number) => {
+                if (animSeqRef.current !== mySeq) return;
+                working[moved!.color][moved!.id] = steps[idx];
+                setDisplayedTokens(cloneTokens(working));
+                playMoveSound(soundEnabledRef.current, idx);
+
+                if (idx + 1 < steps.length) {
+                  animTimerRef.current = window.setTimeout(
+                    () => advanceStep(idx + 1),
+                    STEP_HOP_MS
+                  );
+                } else {
+                  animTimerRef.current = window.setTimeout(() => {
+                    if (animSeqRef.current !== mySeq) return;
+                    setDisplayedTokens(finalTokens);
+                    setHoppingToken(null);
+                    setIsAnimatingMove(false);
+                    animTimerRef.current = null;
+                    if (hadCapture) {
+                      if (capturedHit) {
+                        setSwordSlash(capturedHit);
+                      }
+                      playCaptureSound(soundEnabledRef.current);
+                    } else if (reachedRoundOver) {
+                      playWinSound(soundEnabledRef.current);
+                    }
+                  }, hadCapture ? 130 : 80);
+                }
+              };
+
+              advanceStep(0);
+            } else {
+              setDisplayedTokens(cloneTokens(data.tokens));
+              setHoppingToken(null);
+              setIsAnimatingMove(false);
+            }
+          } else {
+            clearStepAnimation();
+            setDisplayedTokens(cloneTokens(data.tokens));
+            setHoppingToken(null);
+            setIsAnimatingMove(false);
+
+            if (prevRoundState && prevRoundState !== data.roundState) {
+              if (data.roundState === 'round_over') {
+                playWinSound(soundOn);
+              }
+            } else if (prevEvent && prevEvent !== data.lastEvent) {
+              const ev = data.lastEvent.toLowerCase();
+              if (ev.includes('rolled')) {
+                playDiceSound(soundOn);
+              }
+            }
           }
         }
+
+        prevTokensRef.current = cloneTokens(data.tokens);
+        prevCapturesRef.current = { ...data.captures };
         prevEventRef.current = data.lastEvent;
         prevRoundStateRef.current = data.roundState;
+        prevRoundNumberRef.current = data.roundNumber;
 
         setRoom(data);
       },
@@ -193,8 +411,11 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         setRoomNotice(err.message || 'Unable to sync room updates.');
       }
     );
-    return () => unsub();
-  }, [roomCode, currentUser.uid, soundEnabled]);
+    return () => {
+      clearStepAnimation();
+      unsub();
+    };
+  }, [roomCode, currentUser.uid, clearStepAnimation]);
 
   // Subscribe to room members
   useEffect(() => {
@@ -215,12 +436,12 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     return () => unsub();
   }, [roomCode]);
 
-  // Subscribe to quick emoji reactions & chat
+  // Subscribe to quick emoji reactions
   useEffect(() => {
     const q = query(
       collection(db, 'rooms', roomCode, 'reactions'),
       orderBy('createdAt', 'desc'),
-      limit(25)
+      limit(1)
     );
     const unsub = onSnapshot(
       q,
@@ -229,12 +450,16 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           id: d.id,
           ...(d.data() as Omit<RoomReaction, 'id'>),
         }));
-        setReactions(list);
 
         const newest = list[0];
-        if (newest && prevReactionIdRef.current && newest.id !== prevReactionIdRef.current) {
+        if (!reactionsInitializedRef.current) {
+          reactionsInitializedRef.current = true;
+          prevReactionIdRef.current = newest?.id ?? '';
+          return;
+        }
+        if (newest && newest.id !== prevReactionIdRef.current) {
           if (newest.uid !== currentUser.uid) {
-            playReactionSound(soundEnabled);
+            playReactionSound(soundEnabledRef.current);
           }
           if (newest.kind === 'emoji') {
             setFloatingEmoji({
@@ -243,8 +468,6 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               sender: newest.senderName,
             });
           }
-        }
-        if (newest) {
           prevReactionIdRef.current = newest.id;
         }
       },
@@ -252,14 +475,23 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         // Non-critical if user exited
       }
     );
-    return () => unsub();
-  }, [roomCode, currentUser.uid, soundEnabled]);
+    return () => {
+      reactionsInitializedRef.current = false;
+      unsub();
+    };
+  }, [roomCode, currentUser.uid]);
 
   useEffect(() => {
     if (!floatingEmoji) return;
-    const timer = window.setTimeout(() => setFloatingEmoji(null), 2400);
+    const timer = window.setTimeout(() => setFloatingEmoji(null), 3300);
     return () => window.clearTimeout(timer);
   }, [floatingEmoji]);
+
+  useEffect(() => {
+    if (!swordSlash) return;
+    const timer = window.setTimeout(() => setSwordSlash(null), 780);
+    return () => window.clearTimeout(timer);
+  }, [swordSlash]);
 
   const isHost = room?.hostUid === currentUser.uid;
   const myColor = useMemo(() => {
@@ -304,7 +536,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   const handleSelectToken = useCallback(
     async (tokenId: number, isAuto = false) => {
       if (!room || room.roundState !== 'active' || !room.awaitingMove) return;
-      if (!isAuto && !isMyTurn) return;
+      if (!isAuto && (!isMyTurn || isAnimatingMove)) return;
 
       const turnUid = room.seats[room.turnColor];
       const playerName = getPlayerName(turnUid, room.turnColor);
@@ -343,20 +575,20 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         );
       }
     },
-    [room, isMyTurn, getPlayerName]
+    [room, isMyTurn, isAnimatingMove, getPlayerName]
   );
 
   // Roll dice (human or timeout auto-roll)
   const handleRollDice = useCallback(
     async (isAuto = false) => {
-      if (!room || room.roundState !== 'active' || room.awaitingMove || isRollingAnim) {
+      if (!room || room.roundState !== 'active' || room.awaitingMove) {
         return;
       }
-      if (!isAuto && !isMyTurn) return;
+      if (!isAuto && (!isMyTurn || isRollingAnim || isAnimatingMove)) return;
 
       setActionError(null);
       if (!isAuto) {
-        playDiceSound(soundEnabled);
+        playDiceSound(soundEnabledRef.current);
         setIsRollingAnim(true);
       }
 
@@ -473,10 +705,10 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         }, 220);
       }
     },
-    [room, isMyTurn, isRollingAnim, soundEnabled, getPlayerName]
+    [room, isMyTurn, isRollingAnim, isAnimatingMove, getPlayerName]
   );
 
-  // 25s Turn Timer + Auto-Move on Expiry
+  // 25s Turn Timer + Auto-Move on Expiry (staggered fallback for ALL active players, even if Host is AFK)
   useEffect(() => {
     if (!room || room.roundState !== 'active' || room.status !== 'open') {
       return;
@@ -487,15 +719,27 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       const remaining = Math.max(0, Math.ceil((room.turnDeadlineMs - now) / 1000));
       setSecondsLeft(remaining);
 
+      if (isAnimatingMove) return;
+
       const lockKey = `${room.turnColor}-${room.turnDeadlineMs}-${room.awaitingMove}`;
-      if (timeoutLockRef.current === lockKey) return;
+      if (
+        timeoutAttemptRef.current.key === lockKey &&
+        now - timeoutAttemptRef.current.at < 4500
+      ) {
+        return;
+      }
 
       const expiredForOwner = isMyTurn && now >= room.turnDeadlineMs;
       const expiredForHostFallback =
-        !isMyTurn && isHost && now >= room.turnDeadlineMs + 1800;
+        !isMyTurn && isHost && now >= room.turnDeadlineMs + 1200;
+      const expiredForAnyMemberFallback =
+        !isMyTurn &&
+        !isHost &&
+        myColor !== null &&
+        now >= room.turnDeadlineMs + 2800;
 
-      if (expiredForOwner || expiredForHostFallback) {
-        timeoutLockRef.current = lockKey;
+      if (expiredForOwner || expiredForHostFallback || expiredForAnyMemberFallback) {
+        timeoutAttemptRef.current = { key: lockKey, at: now };
         if (room.awaitingMove) {
           const autoTokenId = pickBestMoveTokenId(
             room.tokens,
@@ -515,11 +759,11 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     tick();
     const interval = window.setInterval(tick, 300);
     return () => window.clearInterval(interval);
-  }, [room, isMyTurn, isHost, handleSelectToken, handleRollDice]);
+  }, [room, isMyTurn, isHost, myColor, isAnimatingMove, handleSelectToken, handleRollDice]);
 
   // Spacebar shortcut to roll on your turn
   useEffect(() => {
-    if (!isMyTurn || room?.awaitingMove || isRollingAnim) return;
+    if (!isMyTurn || room?.awaitingMove || isRollingAnim || isAnimatingMove) return;
     const onKey = (e: KeyboardEvent) => {
       if (
         e.target instanceof HTMLInputElement ||
@@ -548,9 +792,10 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       cellKey: string;
     }
 
+    const sourceTokens = displayedTokens ?? room.tokens;
     const flat: FlatToken[] = [];
     for (const color of activeSeatColors) {
-      const arr = room.tokens[color] ?? [];
+      const arr = sourceTokens[color] ?? [];
       arr.forEach((progress, id) => {
         const pos = getTokenBoardPosition(color, id, progress);
         flat.push({
@@ -599,7 +844,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         compact: count > 1,
       };
     });
-  }, [room, activeSeatColors]);
+  }, [room, displayedTokens, activeSeatColors]);
 
   const baseUrl = window.location.href.split('?')[0].split('#')[0];
   const isPrivateDevPreview = window.location.hostname.startsWith('ais-dev-');
@@ -709,24 +954,71 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     }
   };
 
-  const handleSendReaction = async (kind: 'emoji' | 'chat', text: string) => {
+  const handleSendReaction = async (text: string) => {
     if (!room || !text.trim()) return;
     try {
       await sendRoomReaction(
         room.roomCode,
         currentUser.uid,
         currentUser.displayName,
-        kind,
+        'emoji',
         text
       );
-      if (kind === 'chat') {
-        setChatDraft('');
-      }
     } catch (err) {
       setActionError(
-        err instanceof Error ? err.message : 'Failed to send message.'
+        err instanceof Error ? err.message : 'Failed to send reaction.'
       );
     }
+  };
+
+  const updateQuickEmojis = (next: string[]) => {
+    setQuickEmojis(next);
+    saveQuickEmojis(next);
+  };
+
+  const handleToggleQuickEmoji = (emoji: string) => {
+    setEmojiPickerError(null);
+    const clean = emoji.trim();
+    if (!clean) return;
+    if (quickEmojis.includes(clean)) {
+      if (quickEmojis.length <= 1) {
+        setEmojiPickerError('Keep at least 1 emoji.');
+        return;
+      }
+      updateQuickEmojis(quickEmojis.filter((e) => e !== clean));
+      return;
+    }
+    if (quickEmojis.length >= MAX_QUICK_EMOJIS) {
+      setEmojiPickerError(`Max ${MAX_QUICK_EMOJIS} emojis. Remove one first.`);
+      return;
+    }
+    updateQuickEmojis([...quickEmojis, clean]);
+  };
+
+  const handleAddCustomEmoji = () => {
+    setEmojiPickerError(null);
+    const raw = customEmojiInput.trim();
+    if (!raw) return;
+    // Extract the first grapheme cluster so multi-codepoint emojis stay intact
+    let token = raw;
+    if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
+      const segs = Array.from(
+        new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(raw)
+      );
+      if (segs.length > 0) token = segs[0].segment;
+    } else {
+      token = Array.from(raw).slice(0, 2).join('');
+    }
+    if (quickEmojis.includes(token)) {
+      setCustomEmojiInput('');
+      return;
+    }
+    if (quickEmojis.length >= MAX_QUICK_EMOJIS) {
+      setEmojiPickerError(`Max ${MAX_QUICK_EMOJIS} emojis. Remove one first.`);
+      return;
+    }
+    updateQuickEmojis([...quickEmojis, token]);
+    setCustomEmojiInput('');
   };
 
   // Closed / Removed / Missing Room Notice
@@ -1006,16 +1298,22 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
 
   const currentTurnColor = room.turnColor;
   const currentTurnTheme = COLOR_THEMES[currentTurnColor];
-  const currentTurnName = getPlayerName(room.seats[currentTurnColor], currentTurnColor);
+  const currentTurnUid = room.seats[currentTurnColor];
+  const currentTurnMember = currentTurnUid ? membersMap[currentTurnUid] : null;
+  const currentTurnName = getPlayerName(currentTurnUid, currentTurnColor);
   const timerPct = Math.min(100, Math.max(0, (secondsLeft / 25) * 100));
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      <WinnerFireworks active={room.roundState === 'round_over'} />
+      <WinnerFireworks active={room.roundState === 'round_over' && !isAnimatingMove} />
 
       {/* Left: Exact Board Image with Interactive Token Overlay */}
       <div className="lg:col-span-7 flex flex-col items-center gap-3">
-        <div className="relative w-full max-w-[600px] aspect-square rounded-2xl overflow-hidden border border-slate-300 dark:border-slate-700 bg-white shadow-sm select-none">
+        <div
+          className={`relative w-full max-w-[600px] aspect-square rounded-2xl overflow-hidden border border-slate-300 dark:border-slate-700 bg-white shadow-sm select-none ${
+            swordSlash ? 'animate-ludo-board-shake' : ''
+          }`}
+        >
           <img
             src={`${import.meta.env.BASE_URL}assets/aistudio/image_ba7d70ac.png`}
             alt="Ludo 15x15 Board"
@@ -1046,7 +1344,10 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
             })}
 
             {positionedTokens.map((tk) => {
+              const isHopping =
+                hoppingToken?.color === tk.color && hoppingToken?.id === tk.id;
               const isMovable =
+                !isAnimatingMove &&
                 isMyTurn &&
                 room.awaitingMove &&
                 tk.color === currentTurnColor &&
@@ -1064,50 +1365,169 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                     top: `${tk.topPct}%`,
                     left: `${tk.leftPct}%`,
                   }}
-                  className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow-md transition-all duration-200 flex items-center justify-center ${
+                  className={`absolute -translate-x-1/2 rounded-full border-2 border-white shadow-md transition-[top,left,transform] duration-150 ease-out flex items-center justify-center ${
                     theme.bg
                   } ${tk.compact ? 'w-[4.5%] h-[4.5%]' : 'w-[5.6%] h-[5.6%]'} ${
-                    isMovable
-                      ? 'z-30 scale-125 ring-4 ring-slate-900/75 dark:ring-white cursor-pointer animate-bounce'
+                    isHopping
+                      ? 'z-40 scale-125 -translate-y-[72%] shadow-xl ring-2 ring-white'
+                      : isMovable
+                      ? 'z-30 -translate-y-1/2 scale-125 ring-4 ring-slate-900/75 dark:ring-white cursor-pointer animate-bounce'
                       : tk.color === currentTurnColor
-                      ? 'z-20'
-                      : 'z-10'
+                      ? 'z-20 -translate-y-1/2'
+                      : 'z-10 -translate-y-1/2'
                   }`}
                 >
                   <span className="w-[42%] h-[42%] rounded-full bg-white/90" />
                 </button>
               );
             })}
+
+            {/* Sword Slash Hit Animation on Captured Coin */}
+            {swordSlash && (
+              <div
+                key={swordSlash.id}
+                aria-hidden="true"
+                style={{
+                  top: `${swordSlash.topPct}%`,
+                  left: `${swordSlash.leftPct}%`,
+                }}
+                className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-50 w-[26%] h-[26%]"
+              >
+                {/* Impact flash ring */}
+                <div className="absolute top-1/2 left-1/2 w-[56%] h-[56%] rounded-full border-[3px] border-rose-500 bg-amber-300/45 shadow-[0_0_24px_rgba(244,63,94,0.85)] animate-ludo-slash-flash" />
+
+                {/* Glowing curved slash arc */}
+                <svg
+                  viewBox="0 0 120 120"
+                  className="absolute inset-0 w-full h-full overflow-visible drop-shadow-[0_0_10px_rgba(255,255,255,0.95)]"
+                >
+                  <path
+                    d="M 14 22 Q 62 56 108 98"
+                    fill="none"
+                    stroke="rgba(244,63,94,0.85)"
+                    strokeWidth="12"
+                    strokeLinecap="round"
+                    className="animate-ludo-slash-arc"
+                  />
+                  <path
+                    d="M 14 22 Q 62 56 108 98"
+                    fill="none"
+                    stroke="#ffffff"
+                    strokeWidth="5"
+                    strokeLinecap="round"
+                    className="animate-ludo-slash-arc"
+                  />
+                </svg>
+
+                {/* Swinging Steel Sword */}
+                <svg
+                  viewBox="0 0 120 120"
+                  className="absolute top-1/2 left-1/2 w-[115%] h-[115%] overflow-visible drop-shadow-[0_6px_12px_rgba(0,0,0,0.45)] animate-ludo-sword-swing"
+                >
+                  {/* Steel Blade */}
+                  <path
+                    d="M 60 6 L 67 66 L 60 72 L 53 66 Z"
+                    fill="#e2e8f0"
+                    stroke="#475569"
+                    strokeWidth="1.8"
+                  />
+                  {/* Blade Shine */}
+                  <path d="M 60 9 L 64.5 64 L 60 68 Z" fill="#ffffff" />
+                  {/* Gold Crossguard */}
+                  <rect
+                    x="44"
+                    y="69"
+                    width="32"
+                    height="7"
+                    rx="3.5"
+                    fill="#f59e0b"
+                    stroke="#92400e"
+                    strokeWidth="1.6"
+                  />
+                  {/* Wrapped Hilt */}
+                  <rect
+                    x="55"
+                    y="76"
+                    width="10"
+                    height="22"
+                    rx="3"
+                    fill="#7f1d1d"
+                    stroke="#450a0a"
+                    strokeWidth="1.6"
+                  />
+                  {/* Pommel */}
+                  <circle
+                    cx="60"
+                    cy="101"
+                    r="5.5"
+                    fill="#fbbf24"
+                    stroke="#92400e"
+                    strokeWidth="1.5"
+                  />
+                </svg>
+              </div>
+            )}
           </div>
 
-          {/* Floating Emoji Reaction Burst */}
+          {/* Floating Emoji Reaction Burst on Board */}
           {floatingEmoji && (
-            <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-2xl bg-slate-900/90 text-white shadow-lg flex items-center gap-2 text-sm font-semibold">
-              <span className="text-2xl leading-none">{floatingEmoji.emoji}</span>
-              <span>{floatingEmoji.sender}</span>
+            <div
+              key={floatingEmoji.id}
+              aria-live="polite"
+              className="pointer-events-none absolute top-1/2 left-1/2 z-40 flex flex-col items-center gap-1 select-none animate-ludo-reaction"
+            >
+              <span className="text-7xl sm:text-8xl leading-none drop-shadow-[0_8px_18px_rgba(0,0,0,0.35)]">
+                {floatingEmoji.emoji}
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full bg-slate-900/75 text-white text-xs font-semibold shadow-sm backdrop-blur-xs whitespace-nowrap">
+                {floatingEmoji.sender}
+              </span>
             </div>
           )}
         </div>
       </div>
 
-      {/* Right: Turn HUD, Dice, Timer, Players, Reactions & Chat */}
-      <div className="lg:col-span-5 space-y-4">
-        {/* Turn & Dice Roller */}
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <span
-                className={`w-4 h-4 rounded-full ${currentTurnTheme.bg} shrink-0`}
-              />
-              <div className="min-w-0">
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  {isMyTurn ? 'Your Turn' : 'Active Turn'} · Round {room.roundNumber}
-                </div>
-                <div className="text-base font-bold text-slate-900 dark:text-white truncate">
+      {/* Right: Turn HUD, Dice, Reactions & Players */}
+      <div className="lg:col-span-5 space-y-2.5">
+        {/* Turn & Dice Roller (Ultra-Compact) */}
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2">
+          {/* Active Turn Player Photo + Color Circle + Name (Left) | Sound & Tap-to-Roll Dice (Right) */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="relative shrink-0">
+                {currentTurnMember?.avatarData ? (
+                  <img
+                    src={currentTurnMember.avatarData}
+                    alt={currentTurnName}
+                    className={`w-9 h-9 rounded-full object-cover border-2 ${currentTurnTheme.border}`}
+                  />
+                ) : (
+                  <div
+                    className={`w-9 h-9 rounded-full ${currentTurnTheme.bg} text-white text-xs font-bold flex items-center justify-center border-2 border-white dark:border-slate-800 shadow-xs`}
+                  >
+                    {(currentTurnName[0] || 'P').toUpperCase()}
+                  </div>
+                )}
+                <span
+                  aria-hidden="true"
+                  className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full ${currentTurnTheme.bg} ring-2 ring-white dark:ring-slate-900`}
+                />
+              </div>
+              <div className="min-w-0 leading-tight">
+                <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
                   {currentTurnName}{' '}
-                  <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
                     ({COLOR_LABELS[currentTurnColor]})
                   </span>
+                </div>
+                <div className="text-[10px] leading-tight text-slate-500 dark:text-slate-400 truncate">
+                  {isAnimatingMove
+                    ? 'Moving...'
+                    : !isMyTurn
+                    ? 'Waiting...'
+                    : room.awaitingMove
+                    ? 'Tap a coin'
+                    : 'Tap dice to roll'}
                 </div>
               </div>
             </div>
@@ -1117,124 +1537,237 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                 type="button"
                 onClick={onToggleSound}
                 aria-label="Toggle sound"
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
               >
-                {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+                {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
               </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  if (room.roundState === 'active') {
-                    setShowLeaveConfirm(true);
-                  } else {
-                    handleLeaveOrClose();
-                  }
-                }}
-                title={isHost ? 'Close Room' : 'Leave Room'}
-                className="min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>{isHost ? 'Close' : 'Leave'}</span>
-              </button>
-            </div>
-          </div>
 
-          {/* 25s Turn Timer Bar */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs font-medium">
-              <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
-                <Clock className="w-3.5 h-3.5" />
-                <span>Turn Timer</span>
-              </span>
-              <span
-                className={`font-mono-tabular font-bold ${
-                  secondsLeft <= 6
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : 'text-slate-700 dark:text-slate-200'
-                }`}
-              >
-                {secondsLeft}s
-              </span>
-            </div>
-            <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-              <div
-                className={`h-full transition-all duration-300 ${
-                  secondsLeft <= 6 ? 'bg-rose-500' : currentTurnTheme.bg
-                }`}
-                style={{ width: `${timerPct}%` }}
-              />
-            </div>
-          </div>
-
-          {/* Tactile Dice + Roll Button */}
-          <div className="flex items-center gap-4">
-            <div
-              className={`w-16 h-16 rounded-2xl border-2 border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800 flex items-center justify-center shrink-0 transition-transform duration-150 ${
-                isRollingAnim ? 'scale-110 rotate-12' : ''
-              }`}
-            >
-              <svg viewBox="0 0 100 100" className="w-12 h-12">
-                {(DIE_PIPS[room.diceValue] ?? DIE_PIPS[1]).map(([cx, cy], idx) => (
-                  <circle
-                    key={idx}
-                    cx={cx}
-                    cy={cy}
-                    r="9"
-                    fill={currentTurnTheme.hex}
+              <div className="relative w-12 h-12 shrink-0 flex items-center justify-center">
+                {/* Draining Countdown Timer around Dice Outline */}
+                <svg
+                  viewBox="0 0 56 56"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 w-full h-full"
+                >
+                  <rect
+                    x="2.5"
+                    y="2.5"
+                    width="51"
+                    height="51"
+                    rx="11"
+                    ry="11"
+                    fill="none"
+                    className="stroke-slate-200 dark:stroke-slate-700"
+                    strokeWidth="4"
                   />
-                ))}
-              </svg>
-            </div>
+                  <rect
+                    x="2.5"
+                    y="2.5"
+                    width="51"
+                    height="51"
+                    rx="11"
+                    ry="11"
+                    fill="none"
+                    pathLength={100}
+                    strokeDasharray={100}
+                    strokeDashoffset={100 - timerPct}
+                    stroke={secondsLeft <= 6 ? '#f43f5e' : currentTurnTheme.hex}
+                    strokeWidth="4"
+                    strokeLinecap="round"
+                    style={{
+                      transformOrigin: 'center',
+                      transform: 'rotate(-90deg)',
+                    }}
+                    className="transition-[stroke-dashoffset,stroke] duration-500 ease-linear"
+                  />
+                </svg>
 
-            <div className="flex-1 min-w-0 space-y-1.5">
-              <button
-                type="button"
-                disabled={!isMyTurn || room.awaitingMove || isRollingAnim}
-                onClick={() => handleRollDice(false)}
-                className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 active:scale-[0.98] transition-all whitespace-nowrap"
-              >
-                <Dices className="w-4 h-4 shrink-0" />
-                <span>
-                  {!isMyTurn
-                    ? `Waiting for ${currentTurnName}...`
-                    : room.awaitingMove
-                    ? 'Tap a glowing coin'
-                    : 'Roll Dice'}
-                </span>
-              </button>
-              <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
-                {room.lastEvent}
-              </p>
+                <button
+                  type="button"
+                  disabled={!isMyTurn || room.awaitingMove || isRollingAnim || isAnimatingMove}
+                  onClick={() => handleRollDice(false)}
+                  aria-label="Roll dice"
+                  title={
+                    isMyTurn && !room.awaitingMove
+                      ? 'Tap dice to roll'
+                      : `Rolled ${room.diceValue}`
+                  }
+                  className={`relative w-10 h-10 rounded-[9px] bg-slate-50 dark:bg-slate-800 flex items-center justify-center transition-transform duration-150 ${
+                    isMyTurn && !room.awaitingMove && !isRollingAnim && !isAnimatingMove
+                      ? 'cursor-pointer hover:scale-105 active:scale-95'
+                      : 'cursor-default'
+                  } ${isRollingAnim ? 'scale-110 rotate-12' : ''}`}
+                >
+                  <svg viewBox="0 0 100 100" className="w-8 h-8">
+                    {(DIE_PIPS[room.diceValue] ?? DIE_PIPS[1]).map(([cx, cy], idx) => (
+                      <circle
+                        key={idx}
+                        cx={cx}
+                        cy={cy}
+                        r="10"
+                        fill={currentTurnTheme.hex}
+                      />
+                    ))}
+                  </svg>
+                </button>
+              </div>
             </div>
           </div>
 
           {actionError && (
-            <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+            <p className="text-[10px] font-medium text-rose-600 dark:text-rose-400">
               {actionError}
             </p>
           )}
+        </section>
 
-          {isHost && room.roundState === 'active' && (
-            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                Host Controls
-              </span>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setShowEndGameConfirm(true)}
-                className="min-h-[44px] px-3.5 py-2 rounded-xl border border-rose-200 dark:border-rose-800/70 bg-rose-50/70 dark:bg-rose-950/30 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+        {/* Quick Emoji Reactions */}
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
+          <div className="flex items-center justify-between">
+            <h3 className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              Quick Reactions
+            </h3>
+            <span className="text-[10px] font-mono-tabular text-slate-400">
+              Room {room.roomCode}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(38px,1fr))] gap-1.5">
+            {quickEmojis.map((emoji) => (
+              <div key={emoji} className="relative">
+                <button
+                  type="button"
+                  onClick={() =>
+                    showEmojiPicker
+                      ? handleToggleQuickEmoji(emoji)
+                      : handleSendReaction(emoji)
+                  }
+                  title={showEmojiPicker ? `Remove ${emoji}` : `Send ${emoji}`}
+                  className={`w-full min-h-[40px] rounded-lg border text-lg active:scale-95 transition-transform cursor-pointer flex items-center justify-center ${
+                    showEmojiPicker
+                      ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50/40 dark:bg-rose-950/20'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {emoji}
+                </button>
+                {showEmojiPicker && quickEmojis.length > 1 && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-rose-500 text-white flex items-center justify-center shadow-xs"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </span>
+                )}
+              </div>
+            ))}
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowEmojiPicker((prev) => !prev);
+                setEmojiPickerError(null);
+              }}
+              aria-label={showEmojiPicker ? 'Close emoji picker' : 'Add emoji'}
+              title={showEmojiPicker ? 'Done' : 'Add favorite emoji'}
+              className={`min-h-[40px] rounded-lg border border-dashed flex items-center justify-center active:scale-95 transition-colors cursor-pointer ${
+                showEmojiPicker
+                  ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400'
+                  : 'border-slate-300 dark:border-slate-600 bg-transparent text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200'
+              }`}
+            >
+              {showEmojiPicker ? (
+                <Check className="w-4 h-4" />
+              ) : (
+                <Plus className="w-4 h-4" />
+              )}
+            </button>
+          </div>
+
+          {showEmojiPicker && (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleAddCustomEmoji();
+                }}
+                className="flex items-center gap-1.5"
               >
-                <Flag className="w-3.5 h-3.5" />
-                <span>End Game</span>
-              </button>
+                <input
+                  type="text"
+                  value={customEmojiInput}
+                  onChange={(e) => {
+                    setCustomEmojiInput(e.target.value);
+                    if (emojiPickerError) setEmojiPickerError(null);
+                  }}
+                  placeholder="Type or paste any emoji..."
+                  maxLength={12}
+                  aria-label="Custom emoji"
+                  className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+                <button
+                  type="submit"
+                  disabled={!customEmojiInput.trim()}
+                  className="h-8 px-3 rounded-lg bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 disabled:opacity-40 text-white text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  Add
+                </button>
+              </form>
+
+              <div className="grid grid-cols-8 gap-1">
+                {EMOJI_LIBRARY.map((emoji) => {
+                  const isAdded = quickEmojis.includes(emoji);
+                  return (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => handleToggleQuickEmoji(emoji)}
+                      aria-label={isAdded ? `Remove ${emoji}` : `Add ${emoji}`}
+                      className={`h-8 rounded-md text-base flex items-center justify-center transition-transform active:scale-95 cursor-pointer ${
+                        isAdded
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40 ring-1 ring-emerald-500'
+                          : 'bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {emoji}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-[10px]">
+                <span className="text-rose-600 dark:text-rose-400 truncate">
+                  {emojiPickerError || `${quickEmojis.length}/${MAX_QUICK_EMOJIS} saved`}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateQuickEmojis(DEFAULT_QUICK_EMOJIS);
+                      setEmojiPickerError(null);
+                    }}
+                    className="text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 underline cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowEmojiPicker(false);
+                      setEmojiPickerError(null);
+                    }}
+                    className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
             </div>
           )}
         </section>
 
         {/* Seated Players & Home Gate Status */}
-        <section className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <section className="space-y-1.5">
           {activeSeatColors.map((color) => {
             const uid = room.seats[color]!;
             const member = membersMap[uid];
@@ -1251,35 +1784,57 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
             return (
               <div
                 key={color}
-                className={`rounded-2xl border p-3.5 transition-colors ${
+                className={`rounded-xl border px-2.5 py-1.5 flex items-center justify-between gap-2.5 transition-colors ${
                   isTurn
                     ? `${theme.border} ${theme.softBg}`
                     : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {member?.avatarData ? (
-                      <img
-                        src={member.avatarData}
-                        alt={name}
-                        className="w-8 h-8 rounded-lg object-cover border border-white dark:border-slate-700 shrink-0"
-                      />
-                    ) : (
-                      <div
-                        className={`w-8 h-8 rounded-lg ${theme.bg} text-white text-xs font-bold flex items-center justify-center shrink-0`}
-                      >
-                        {(name[0] || 'P').toUpperCase()}
-                      </div>
-                    )}
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                        {name}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {COLOR_LABELS[color]}
-                        {placeIdx >= 0 ? ` · #${placeIdx + 1}` : ''}
-                      </div>
+                {/* Left: Photo + Name & Colour below */}
+                <div className="flex items-center gap-2 min-w-0">
+                  {member?.avatarData ? (
+                    <img
+                      src={member.avatarData}
+                      alt={name}
+                      className="w-7 h-7 rounded-lg object-cover border border-white dark:border-slate-700 shrink-0"
+                    />
+                  ) : (
+                    <div
+                      className={`w-7 h-7 rounded-lg ${theme.bg} text-white text-[11px] font-bold flex items-center justify-center shrink-0`}
+                    >
+                      {(name[0] || 'P').toUpperCase()}
+                    </div>
+                  )}
+                  <div className="min-w-0 leading-tight">
+                    <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                      {name}
+                    </div>
+                    <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                      {COLOR_LABELS[color]}
+                      {placeIdx >= 0 ? ` · #${placeIdx + 1}` : ''}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Right: Home count, Gate status, and optional Kick button */}
+                <div className="flex items-center gap-2 shrink-0">
+                  <div className="text-right leading-tight">
+                    <div className="text-[11px] font-mono-tabular font-medium text-slate-700 dark:text-slate-200">
+                      Home: {finishedCount}/4
+                    </div>
+                    <div
+                      className={`inline-flex items-center gap-1 text-[10px] font-semibold ${
+                        isGateOpen
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-amber-700 dark:text-amber-400'
+                      }`}
+                    >
+                      {isGateOpen ? (
+                        <Unlock className="w-2.5 h-2.5" />
+                      ) : (
+                        <Lock className="w-2.5 h-2.5" />
+                      )}
+                      <span>{isGateOpen ? 'Gate Open' : 'Need 1 Capture'}</span>
                     </div>
                   </div>
 
@@ -1290,104 +1845,50 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                       onClick={() => handleKick(uid)}
                       title={`Kick ${name}`}
                       aria-label={`Kick ${name}`}
-                      className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 shrink-0"
+                      className="w-7 h-7 flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 shrink-0"
                     >
                       <UserX className="w-3.5 h-3.5" />
                     </button>
                   )}
                 </div>
-
-                <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 font-mono-tabular">
-                  <span>Home: {finishedCount}/4</span>
-                  <span
-                    className={`inline-flex items-center gap-1 font-sans font-semibold ${
-                      isGateOpen
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-amber-700 dark:text-amber-400'
-                    }`}
-                  >
-                    {isGateOpen ? (
-                      <Unlock className="w-3 h-3" />
-                    ) : (
-                      <Lock className="w-3 h-3" />
-                    )}
-                    <span>{isGateOpen ? 'Gate Open' : 'Need 1 Capture'}</span>
-                  </span>
-                </div>
               </div>
             );
           })}
         </section>
+      </div>
 
-        {/* Quick Emoji Reactions & Short Chat */}
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
-              <MessageCircle className="w-3.5 h-3.5" />
-              <span>Quick Reactions &amp; Chat</span>
-            </h3>
-            <span className="text-[11px] font-mono-tabular text-slate-400">
-              Room {room.roomCode}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-6 gap-1.5">
-            {QUICK_EMOJIS.map((emoji) => (
-              <button
-                key={emoji}
-                type="button"
-                onClick={() => handleSendReaction('emoji', emoji)}
-                className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-lg active:scale-95 transition-transform"
-              >
-                {emoji}
-              </button>
-            ))}
-          </div>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleSendReaction('chat', chatDraft);
-            }}
-            className="flex items-center gap-2"
+      {/* Bottom Footer Actions: End Game & Close / Leave Room */}
+      <div className="lg:col-span-12 flex flex-wrap items-center justify-center gap-2.5 pt-3 pb-4 border-t border-slate-200/70 dark:border-slate-800/70">
+        {isHost && room.roundState === 'active' && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setShowEndGameConfirm(true)}
+            className="min-h-[40px] px-4 py-2 rounded-xl border border-amber-200 dark:border-amber-900/60 text-xs font-semibold text-amber-700 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
-            <input
-              type="text"
-              maxLength={120}
-              value={chatDraft}
-              onChange={(e) => setChatDraft(e.target.value)}
-              placeholder="Send a quick message..."
-              className="min-h-[42px] flex-1 px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
-            />
-            <button
-              type="submit"
-              aria-label="Send message"
-              className="min-h-[42px] min-w-[42px] rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 text-white flex items-center justify-center shrink-0"
-            >
-              <Send className="w-4 h-4" />
-            </button>
-          </form>
-
-          {reactions.length > 0 && (
-            <ul className="space-y-1 max-h-28 overflow-y-auto pt-1">
-              {reactions.slice(0, 6).map((item) => (
-                <li
-                  key={item.id}
-                  className="text-xs text-slate-600 dark:text-slate-300 truncate"
-                >
-                  <span className="font-semibold text-slate-900 dark:text-white">
-                    {item.senderName}:
-                  </span>{' '}
-                  {item.text}
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
+            <Flag className="w-3.5 h-3.5" />
+            <span>End Game</span>
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            if (room.roundState === 'active') {
+              setShowLeaveConfirm(true);
+            } else {
+              handleLeaveOrClose();
+            }
+          }}
+          className="min-h-[40px] px-4 py-2 rounded-xl border border-rose-200 dark:border-rose-900/60 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          <span>{isHost ? 'Close Room' : 'Leave Room'}</span>
+        </button>
       </div>
 
       {/* Match Podium & Rematch Modal */}
-      {room.roundState === 'round_over' && room.placements.length > 0 && (
+      {room.roundState === 'round_over' && !isAnimatingMove && room.placements.length > 0 && (
         <div
           role="dialog"
           aria-modal="true"
