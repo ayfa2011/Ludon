@@ -209,6 +209,17 @@ describe('Step 3: Safe PWA update lifecycle', () => {
 });
 
 describe('Step 4: Start / Rematch duplicate protection', () => {
+  it('allows a solo host to start and rematch, and rejects an empty room', () => {
+    const base = {
+      latestStatus: 'open' as const, latestRoundState: 'lobby' as const,
+      latestRoundNumber: 1, memberCount: 1, expectedRoundNumber: 1, isRematch: false,
+    };
+    assert.deepEqual(evaluateStartOrRematchTransition(base), { action: 'proceed', nextRoundNumber: 1 });
+    assert.deepEqual(evaluateStartOrRematchTransition({ ...base, latestRoundState: 'round_over', isRematch: true }),
+      { action: 'proceed', nextRoundNumber: 2 });
+    assert.equal(evaluateStartOrRematchTransition({ ...base, memberCount: 0 }).action, 'reject');
+  });
+
   it('allows legitimate lobby start and rematch round increments', () => {
     assert.deepEqual(
       evaluateStartOrRematchTransition({

@@ -310,13 +310,22 @@ export function computeProgressPath(
   return [toProgress];
 }
 
+/** Solo practice can enter the home lane without capturing an opponent. */
+export function isHomeUnlocked(
+  capturesCount: number,
+  seats?: Record<PlayerColor, string | null>
+): boolean {
+  return capturesCount >= 1 || Boolean(seats && PLAYER_ORDER.filter((color) => seats[color] != null).length === 1);
+}
+
 export function getLegalTokenIds(
   tokens: Record<PlayerColor, number[]>,
   color: PlayerColor,
   dice: number,
-  capturesCount: number
+  capturesCount: number,
+  seats?: Record<PlayerColor, string | null>
 ): number[] {
-  const hasCaptured = capturesCount >= 1;
+  const hasCaptured = isHomeUnlocked(capturesCount, seats);
   const arr = tokens[color] ?? [];
   const legal: number[] = [];
   for (let i = 0; i < arr.length; i++) {
@@ -334,11 +343,11 @@ export function pickBestMoveTokenId(
   captures: Record<PlayerColor, number>,
   seats?: Record<PlayerColor, string | null>
 ): number | null {
-  const legal = getLegalTokenIds(tokens, color, dice, captures[color] ?? 0);
+  const legal = getLegalTokenIds(tokens, color, dice, captures[color] ?? 0, seats);
   if (legal.length === 0) return null;
   if (legal.length === 1) return legal[0];
 
-  const hasCaptured = (captures[color] ?? 0) >= 1;
+  const hasCaptured = isHomeUnlocked(captures[color] ?? 0, seats);
   let bestId = legal[0];
   let bestScore = -Infinity;
 
@@ -441,7 +450,7 @@ export function resolveLudoMove(params: {
   const nextProgress = computeNextProgress(
     currentProgress,
     dice,
-    prevCaptures >= 1
+    isHomeUnlocked(prevCaptures, seats)
   );
   if (nextProgress === null) return null;
 
@@ -494,7 +503,8 @@ export function resolveLudoMove(params: {
     (c) => Boolean(seats[c]) && !nextPlacements.includes(c)
   );
   let nextRoundState: 'active' | 'round_over' = 'active';
-  if (unfinishedSeatColors.length <= 1) {
+  const soloPractice = PLAYER_ORDER.filter((c) => Boolean(seats[c])).length === 1;
+  if (unfinishedSeatColors.length === 0 || (!soloPractice && unfinishedSeatColors.length <= 1)) {
     for (const c of unfinishedSeatColors) {
       nextPlacements.push(c);
     }

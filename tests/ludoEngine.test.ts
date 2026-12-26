@@ -89,6 +89,26 @@ describe('computeNextProgress & Home Gate rules', () => {
 });
 
 describe('resolveLudoMove', () => {
+  it('keeps solo practice active until all four tokens finish and permits home entry', () => {
+    const tokens = emptyTokens();
+    tokens.red = [49, -1, -1, -1];
+    const seats = { red: 'u1', green: null, yellow: null, blue: null };
+    const args = { tokens, captures: emptyCaptures(), placements: [], seats,
+      color: 'red' as const, tokenId: 0, dice: 2, consecutiveSixes: 0, playerName: 'Asha' };
+    const move = resolveLudoMove(args);
+    assert.ok(move);
+    assert.equal(move.nextTokens.red[0], 51);
+    assert.equal(move.nextRoundState, 'active');
+    assert.equal(move.nextTurnColor, 'red');
+    const finished = resolveLudoMove({ ...args, tokens: { ...tokens, red: [56, 56, 56, 54] }, tokenId: 3 });
+    assert.ok(finished);
+    assert.equal(finished.nextRoundState, 'round_over');
+    assert.deepEqual(finished.nextPlacements, ['red']);
+    const multiplayer = resolveLudoMove({ ...args, seats: { ...seats, yellow: 'u2' } });
+    assert.ok(multiplayer);
+    assert.equal(multiplayer.nextTokens.red[0], 57);
+  });
+
   it('captures opponent on unsafe square, unlocks Home Gate, and grants bonus roll', () => {
     const tokens = emptyTokens();
     tokens.red[0] = 2; // moving +3 -> track index 5 (unsafe)

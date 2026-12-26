@@ -297,6 +297,24 @@ describe('Firestore security rules', () => {
     );
   });
 
+  it('allows a solo host to start and enter the home lane without a capture', async () => {
+    await seedLobbyRoom({ memberUids: ['host1'], seats: { red: 'host1', green: null, yellow: null, blue: null } });
+    const hostDb = testEnv.authenticatedContext('host1').firestore();
+    await assertSucceeds(updateDoc(doc(hostDb, 'rooms', ROOM_CODE), {
+      roundState: 'active', roundNumber: 1, lastEvent: 'Match started!',
+      updatedAt: serverTimestamp(),
+    }));
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await updateDoc(doc(ctx.firestore(), 'rooms', ROOM_CODE), {
+        'tokens.red': [49, -1, -1, -1], diceValue: 2, awaitingMove: true,
+      });
+    });
+    await assertSucceeds(updateDoc(doc(hostDb, 'rooms', ROOM_CODE), {
+      'tokens.red': [51, -1, -1, -1], diceValue: 2, awaitingMove: false,
+      turnColor: 'red', consecutiveSixes: 0, lastEvent: 'Moved', updatedAt: serverTimestamp(),
+    }));
+  });
+
   it('blocks non-host from manually ending an active game (Action 9)', async () => {
     await seedActiveTwoPlayerRoom();
     const guestDb = testEnv.authenticatedContext('guest1').firestore();

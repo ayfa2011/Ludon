@@ -316,7 +316,8 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       room.tokens,
       room.turnColor,
       room.diceValue,
-      room.captures[room.turnColor] ?? 0
+      room.captures[room.turnColor] ?? 0,
+      room.seats
     );
   }, [room]);
 

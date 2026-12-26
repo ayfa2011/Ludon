@@ -267,11 +267,11 @@ service cloud.firestore {
         || (data.turnColor == 'blue' && data.seats.blue == null);
     }
 
-    function hasCaptured(captures, color) {
-      return (color == 'red' && captures.red >= 1)
-        || (color == 'green' && captures.green >= 1)
-        || (color == 'yellow' && captures.yellow >= 1)
-        || (color == 'blue' && captures.blue >= 1);
+    function isHomeUnlocked(captures, seats, color) {
+      return (color == 'red' && (captures.red >= 1 || (seats.red != null && seats.green == null && seats.yellow == null && seats.blue == null)))
+        || (color == 'green' && (captures.green >= 1 || (seats.green != null && seats.red == null && seats.yellow == null && seats.blue == null)))
+        || (color == 'yellow' && (captures.yellow >= 1 || (seats.yellow != null && seats.red == null && seats.green == null && seats.blue == null)))
+        || (color == 'blue' && (captures.blue >= 1 || (seats.blue != null && seats.red == null && seats.green == null && seats.yellow == null)));
     }
 
     function isActivePlayerColor(seats, placements, color) {
@@ -518,7 +518,7 @@ service cloud.firestore {
     function isValidMoveExecution(prev, next, dice, isRollAndMove) {
       let color = prev.turnColor;
       let moved = getMovedNextProg(prev.tokens[color], next.tokens[color]);
-      return isValidTurnColorTokensUpdateForDice(prev.tokens[color], next.tokens[color], dice, hasCaptured(prev.captures, color))
+      return isValidTurnColorTokensUpdateForDice(prev.tokens[color], next.tokens[color], dice, isHomeUnlocked(prev.captures, prev.seats, color))
         && (next.captures != prev.captures
           ? validCaptureMove(prev, next, dice, isRollAndMove, moved)
           : isValidMoveWithMovedProg(prev, next, dice, isRollAndMove, moved));
@@ -537,7 +537,7 @@ service cloud.firestore {
           && next.turnColor == prev.turnColor
           && !(next.diceValue == 6 && prev.consecutiveSixes >= 2)
           && next.consecutiveSixes == (next.diceValue == 6 ? prev.consecutiveSixes + 1 : 0)
-          && hasAnyLegalMove(prev.tokens[prev.turnColor], next.diceValue, hasCaptured(prev.captures, prev.turnColor))
+          && hasAnyLegalMove(prev.tokens[prev.turnColor], next.diceValue, isHomeUnlocked(prev.captures, prev.seats, prev.turnColor))
         )
         // 3B: Rolled 3rd consecutive 6 (forfeit) OR rolled with zero legal moves
         || (
@@ -551,7 +551,7 @@ service cloud.firestore {
           && next.turnColor == expectedNextActiveColor(prev.seats, prev.placements, prev.turnColor)
           && (
             (next.diceValue == 6 && prev.consecutiveSixes >= 2)
-            || !hasAnyLegalMove(prev.tokens[prev.turnColor], next.diceValue, hasCaptured(prev.captures, prev.turnColor))
+            || !hasAnyLegalMove(prev.tokens[prev.turnColor], next.diceValue, isHomeUnlocked(prev.captures, prev.seats, prev.turnColor))
           )
         )
         // 3C: Rolled dice + immediate single/auto token move in one atomic write
@@ -581,7 +581,7 @@ service cloud.firestore {
           && next.roundState == 'active'
           && next.consecutiveSixes == 0
           && next.turnColor == expectedNextActiveColor(prev.seats, prev.placements, prev.turnColor)
-          && !hasAnyLegalMove(prev.tokens[prev.turnColor], prev.diceValue, hasCaptured(prev.captures, prev.turnColor))
+          && !hasAnyLegalMove(prev.tokens[prev.turnColor], prev.diceValue, isHomeUnlocked(prev.captures, prev.seats, prev.turnColor))
         )
       );
     }

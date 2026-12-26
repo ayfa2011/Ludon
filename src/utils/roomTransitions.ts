@@ -31,10 +31,10 @@ export function evaluateStartOrRematchTransition(params: {
   if (latestStatus === 'closed') {
     return { action: 'reject', reason: 'This room has been closed.' };
   }
-  if (memberCount < 2) {
+  if (memberCount < 1) {
     return {
       action: 'reject',
-      reason: 'At least 2 players are required to start.',
+      reason: 'At least 1 player is required to start.',
     };
   }
 

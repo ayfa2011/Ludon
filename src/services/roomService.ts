@@ -194,7 +194,7 @@ export function formatFirestoreErrorMessage(
     if (parsed && typeof parsed.error === 'string') {
       const lower = parsed.error.toLowerCase();
       if (lower.includes('permission')) {
-        return '';
+        return 'Unable to sync this room. Please retry or rejoin.';
       }
       if (lower.includes('offline') || lower.includes('network')) {
         return 'Network unavailable. Retrying sync...';
@@ -206,7 +206,7 @@ export function formatFirestoreErrorMessage(
   }
   const plainLower = error.message.toLowerCase();
   if (plainLower.includes('permission')) {
-    return '';
+    return 'Unable to sync this room. Please retry or rejoin.';
   }
   return error.message;
 }
@@ -1108,7 +1108,8 @@ export async function commitDiceRollTransaction(params: {
         room.tokens,
         room.turnColor,
         rolled,
-        room.captures[room.turnColor] ?? 0
+        room.captures[room.turnColor] ?? 0,
+        room.seats
       );
 
       if (legal.length === 0) {
@@ -1343,7 +1344,8 @@ export async function commitRecoverStuckTurnTransaction(params: {
           room.tokens,
           room.turnColor,
           room.diceValue,
-          room.captures[room.turnColor] ?? 0
+          room.captures[room.turnColor] ?? 0,
+          room.seats
         );
         if (legal.length > 0) {
           return false;
