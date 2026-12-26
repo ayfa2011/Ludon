@@ -160,16 +160,24 @@ export async function syncServerClockFromServer(
 async function withClockDriftRetry<T>(
   uid: string | undefined,
   fallbackProfile: UserProfile | undefined,
-  op: () => Promise<T>
+  op: (includeExpiresAt: boolean) => Promise<T>
 ): Promise<T> {
   try {
-    return await op();
+    return await op(true);
   } catch (error) {
     if (isPermissionDeniedError(error)) {
       const calibrated = await syncServerClockFromServer(uid, fallbackProfile);
       if (calibrated) {
-        return await op();
+        try {
+          return await op(true);
+        } catch (retryError) {
+          if (isPermissionDeniedError(retryError)) {
+            return await op(false);
+          }
+          throw retryError;
+        }
       }
+      return await op(false);
     }
     throw error;
   }
@@ -371,6 +379,56 @@ export async function createLudoRoom(
   for (let attempt = 0; attempt < 5; attempt++) {
     const roomCode = attempt === 0 && usePreferred ? usePreferred : generateRoomCode();
     const roomRef = doc(db, 'rooms', roomCode);
+    const memberRef = doc(db, 'rooms', roomCode, 'members', profile.uid);
+    const presenceRef = doc(db, 'rooms', roomCode, 'presence', profile.uid);
+
+    const ensureHostMemberAndPresence = async () => {
+      await withClockDriftRetry(profile.uid, profile, async (includeExpiresAt) => {
+        const [memberSnap, presenceSnap] = await withWriteTimeout(
+          Promise.all([getDoc(memberRef), getDoc(presenceRef)])
+        );
+        const batch = writeBatch(db);
+        const ttlExpiresAt = includeExpiresAt ? buildExpiresAt(ROOM_TTL_MS) : null;
+
+        if (memberSnap.exists()) {
+          const memberPatch: Record<string, unknown> = {
+            displayName: cleanName,
+            avatarData: cleanAvatar,
+          };
+          if (ttlExpiresAt) memberPatch.expiresAt = ttlExpiresAt;
+          batch.update(memberRef, memberPatch);
+        } else {
+          const memberPayload: Record<string, unknown> = {
+            uid: profile.uid,
+            displayName: cleanName,
+            avatarData: cleanAvatar,
+            joinedAt: serverTimestamp(),
+          };
+          if (ttlExpiresAt) memberPayload.expiresAt = ttlExpiresAt;
+          batch.set(memberRef, memberPayload);
+        }
+
+        if (presenceSnap.exists()) {
+          const presencePatch: Record<string, unknown> = {
+            online: true,
+            lastSeenAt: serverTimestamp(),
+          };
+          if (ttlExpiresAt) presencePatch.expiresAt = ttlExpiresAt;
+          batch.update(presenceRef, presencePatch);
+        } else {
+          const presencePayload: Record<string, unknown> = {
+            uid: profile.uid,
+            online: true,
+            lastSeenAt: serverTimestamp(),
+          };
+          if (ttlExpiresAt) presencePayload.expiresAt = ttlExpiresAt;
+          batch.set(presenceRef, presencePayload);
+        }
+
+        return withWriteTimeout(batch.commit());
+      });
+    };
+
     let existingSnap;
     try {
       existingSnap = await withWriteTimeout(
@@ -392,6 +450,18 @@ export async function createLudoRoom(
         existingData.status === 'open' &&
         existingData.memberUids.includes(profile.uid)
       ) {
+        try {
+          await ensureHostMemberAndPresence();
+        } catch (error) {
+          if (error instanceof WriteTimeoutError) {
+            throw new WriteTimeoutError(error.message, roomCode);
+          }
+          handleFirestoreError(
+            error,
+            OperationType.WRITE,
+            `rooms/${roomCode}/members/${profile.uid}`
+          );
+        }
         setActiveRoomCode(roomCode);
         return roomCode;
       }
@@ -399,9 +469,8 @@ export async function createLudoRoom(
     }
 
     try {
-      await withClockDriftRetry(profile.uid, profile, () => {
-        const batch = writeBatch(db);
-        batch.set(roomRef, {
+      await withClockDriftRetry(profile.uid, profile, (includeExpiresAt) => {
+        const roomPayload: Record<string, unknown> = {
           roomCode,
           hostUid: profile.uid,
           status: 'open',
@@ -422,31 +491,15 @@ export async function createLudoRoom(
           lastEvent: `${cleanName} created room ${roomCode}`.slice(0, 140),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-          expiresAt: buildExpiresAt(ROOM_TTL_MS),
-        });
-
-        batch.set(doc(db, 'rooms', roomCode, 'members', profile.uid), {
-          uid: profile.uid,
-          displayName: cleanName,
-          avatarData: cleanAvatar,
-          joinedAt: serverTimestamp(),
-          expiresAt: buildExpiresAt(ROOM_TTL_MS),
-        });
-
-        batch.set(doc(db, 'rooms', roomCode, 'presence', profile.uid), {
-          uid: profile.uid,
-          online: true,
-          lastSeenAt: serverTimestamp(),
-          expiresAt: buildExpiresAt(ROOM_TTL_MS),
-        });
-
-        return withWriteTimeout(batch.commit());
+        };
+        if (includeExpiresAt) {
+          roomPayload.expiresAt = buildExpiresAt(ROOM_TTL_MS);
+        }
+        return withWriteTimeout(setDoc(roomRef, roomPayload));
       });
-      setActiveRoomCode(roomCode);
-      return roomCode;
     } catch (error) {
       if (error instanceof WriteTimeoutError) {
-        // Verify if the background batch actually finished before surfacing timeout
+        // Verify if the background setDoc actually finished before surfacing timeout
         try {
           const checkSnap = await withWriteTimeout(getDocFromServer(roomRef), 4000);
           if (checkSnap.exists()) {
@@ -456,8 +509,13 @@ export async function createLudoRoom(
               data.status === 'open' &&
               data.memberUids.includes(profile.uid)
             ) {
-              setActiveRoomCode(roomCode);
-              return roomCode;
+              try {
+                await ensureHostMemberAndPresence();
+                setActiveRoomCode(roomCode);
+                return roomCode;
+              } catch {
+                // Keep roomCode for retry
+              }
             }
           }
         } catch {
@@ -466,6 +524,21 @@ export async function createLudoRoom(
         throw new WriteTimeoutError(error.message, roomCode);
       }
       handleFirestoreError(error, OperationType.CREATE, `rooms/${roomCode}`);
+    }
+
+    try {
+      await ensureHostMemberAndPresence();
+      setActiveRoomCode(roomCode);
+      return roomCode;
+    } catch (error) {
+      if (error instanceof WriteTimeoutError) {
+        throw new WriteTimeoutError(error.message, roomCode);
+      }
+      handleFirestoreError(
+        error,
+        OperationType.CREATE,
+        `rooms/${roomCode}/members/${profile.uid}`
+      );
     }
   }
 
@@ -487,7 +560,7 @@ export async function joinLudoRoom(
   const cleanAvatar = sanitizeAvatar(profile.avatarData);
 
   try {
-    await withClockDriftRetry(profile.uid, profile, () =>
+    await withClockDriftRetry(profile.uid, profile, (includeExpiresAt) =>
       withWriteTimeout(
         runTransaction(db, async (tx) => {
           const snap = await tx.get(roomRef);
@@ -501,31 +574,46 @@ export async function joinLudoRoom(
           }
 
           const presenceRef = doc(db, 'rooms', roomCode, 'presence', profile.uid);
-          const memberSnap = await tx.get(memberRef);
-          const ttlExpiresAt = buildExpiresAt(ROOM_TTL_MS);
+          const [memberSnap, presenceSnap] = await Promise.all([
+            tx.get(memberRef),
+            tx.get(presenceRef),
+          ]);
+          const ttlExpiresAt = includeExpiresAt ? buildExpiresAt(ROOM_TTL_MS) : null;
 
           if (room.memberUids.includes(profile.uid)) {
             if (memberSnap.exists()) {
-              tx.update(memberRef, {
+              const memberPatch: Record<string, unknown> = {
                 displayName: cleanName,
                 avatarData: cleanAvatar,
-                expiresAt: ttlExpiresAt,
-              });
+              };
+              if (ttlExpiresAt) memberPatch.expiresAt = ttlExpiresAt;
+              tx.update(memberRef, memberPatch);
             } else {
-              tx.set(memberRef, {
+              const memberPayload: Record<string, unknown> = {
                 uid: profile.uid,
                 displayName: cleanName,
                 avatarData: cleanAvatar,
                 joinedAt: serverTimestamp(),
-                expiresAt: ttlExpiresAt,
-              });
+              };
+              if (ttlExpiresAt) memberPayload.expiresAt = ttlExpiresAt;
+              tx.set(memberRef, memberPayload);
             }
-            tx.set(presenceRef, {
-              uid: profile.uid,
-              online: true,
-              lastSeenAt: serverTimestamp(),
-              expiresAt: ttlExpiresAt,
-            });
+            if (presenceSnap.exists()) {
+              const presencePatch: Record<string, unknown> = {
+                online: true,
+                lastSeenAt: serverTimestamp(),
+              };
+              if (ttlExpiresAt) presencePatch.expiresAt = ttlExpiresAt;
+              tx.update(presenceRef, presencePatch);
+            } else {
+              const presencePayload: Record<string, unknown> = {
+                uid: profile.uid,
+                online: true,
+                lastSeenAt: serverTimestamp(),
+              };
+              if (ttlExpiresAt) presencePayload.expiresAt = ttlExpiresAt;
+              tx.set(presenceRef, presencePayload);
+            }
             return;
           }
 
@@ -553,26 +641,38 @@ export async function joinLudoRoom(
           });
 
           if (memberSnap.exists()) {
-            tx.update(memberRef, {
+            const memberPatch: Record<string, unknown> = {
               displayName: cleanName,
               avatarData: cleanAvatar,
-              expiresAt: ttlExpiresAt,
-            });
+            };
+            if (ttlExpiresAt) memberPatch.expiresAt = ttlExpiresAt;
+            tx.update(memberRef, memberPatch);
           } else {
-            tx.set(memberRef, {
+            const memberPayload: Record<string, unknown> = {
               uid: profile.uid,
               displayName: cleanName,
               avatarData: cleanAvatar,
               joinedAt: serverTimestamp(),
-              expiresAt: ttlExpiresAt,
-            });
+            };
+            if (ttlExpiresAt) memberPayload.expiresAt = ttlExpiresAt;
+            tx.set(memberRef, memberPayload);
           }
-          tx.set(presenceRef, {
-            uid: profile.uid,
-            online: true,
-            lastSeenAt: serverTimestamp(),
-            expiresAt: ttlExpiresAt,
-          });
+          if (presenceSnap.exists()) {
+            const presencePatch: Record<string, unknown> = {
+              online: true,
+              lastSeenAt: serverTimestamp(),
+            };
+            if (ttlExpiresAt) presencePatch.expiresAt = ttlExpiresAt;
+            tx.update(presenceRef, presencePatch);
+          } else {
+            const presencePayload: Record<string, unknown> = {
+              uid: profile.uid,
+              online: true,
+              lastSeenAt: serverTimestamp(),
+            };
+            if (ttlExpiresAt) presencePayload.expiresAt = ttlExpiresAt;
+            tx.set(presenceRef, presencePayload);
+          }
         })
       )
     );
@@ -619,8 +719,8 @@ export async function startOrRematchRoom(
 
   const roomRef = doc(db, 'rooms', room.roomCode);
   try {
-    return await withWriteTimeout(
-      withClockDriftRetry(room.hostUid, undefined, () =>
+    return await withClockDriftRetry(room.hostUid, undefined, (includeExpiresAt) =>
+      withWriteTimeout(
         runTransaction(db, async (tx) => {
           const snap = await tx.get(roomRef);
           if (!snap.exists()) {
@@ -654,7 +754,7 @@ export async function startOrRematchRoom(
           }
           const firstColor = PLAYER_ORDER.find((c) => Boolean(seats[c])) ?? 'red';
 
-          tx.update(roomRef, {
+          const payload: Record<string, unknown> = {
             roundState: 'active',
             roundNumber: transition.nextRoundNumber,
             seats,
@@ -667,9 +767,13 @@ export async function startOrRematchRoom(
             consecutiveSixes: 0,
             turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
             lastEvent: isRematch ? 'Rematch started!' : 'Match started!',
-            expiresAt: buildExpiresAt(ROOM_TTL_MS),
             updatedAt: serverTimestamp(),
-          });
+          };
+          if (includeExpiresAt) {
+            payload.expiresAt = buildExpiresAt(ROOM_TTL_MS);
+          }
+
+          tx.update(roomRef, payload);
           return { started: true, alreadyStarted: false };
         })
       )
@@ -692,8 +796,8 @@ export async function startOrRematchRoom(
 export async function returnRoomToLobby(room: LudoRoomDoc): Promise<void> {
   const roomRef = doc(db, 'rooms', room.roomCode);
   try {
-    await withWriteTimeout(
-      withClockDriftRetry(room.hostUid, undefined, () =>
+    await withClockDriftRetry(room.hostUid, undefined, (includeExpiresAt) =>
+      withWriteTimeout(
         runTransaction(db, async (tx) => {
           const snap = await tx.get(roomRef);
           if (!snap.exists()) {
@@ -721,7 +825,7 @@ export async function returnRoomToLobby(room: LudoRoomDoc): Promise<void> {
           }
           const firstColor = PLAYER_ORDER.find((c) => Boolean(seats[c])) ?? 'red';
 
-          tx.update(roomRef, {
+          const payload: Record<string, unknown> = {
             roundState: 'lobby',
             roundNumber: latest.roundNumber + 1,
             seats,
@@ -734,9 +838,13 @@ export async function returnRoomToLobby(room: LudoRoomDoc): Promise<void> {
             consecutiveSixes: 0,
             turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
             lastEvent: 'Returned to lobby — waiting for players',
-            expiresAt: buildExpiresAt(ROOM_TTL_MS),
             updatedAt: serverTimestamp(),
-          });
+          };
+          if (includeExpiresAt) {
+            payload.expiresAt = buildExpiresAt(ROOM_TTL_MS);
+          }
+
+          tx.update(roomRef, payload);
         })
       )
     );
@@ -1318,18 +1426,21 @@ export async function sendRoomReaction(
   const cleanText = text.trim().slice(0, 120);
   if (!cleanText) return;
   try {
-    await withWriteTimeout(
-      withClockDriftRetry(uid, undefined, () =>
-        addDoc(collection(db, 'rooms', roomCode, 'reactions'), {
-          uid,
-          senderName: sanitizeName(senderName),
-          kind,
-          text: cleanText,
-          createdAt: serverTimestamp(),
-          expiresAt: buildExpiresAt(REACTION_TTL_MS),
-        })
-      )
-    );
+    await withClockDriftRetry(uid, undefined, (includeExpiresAt) => {
+      const payload: Record<string, unknown> = {
+        uid,
+        senderName: sanitizeName(senderName),
+        kind,
+        text: cleanText,
+        createdAt: serverTimestamp(),
+      };
+      if (includeExpiresAt) {
+        payload.expiresAt = buildExpiresAt(REACTION_TTL_MS);
+      }
+      return withWriteTimeout(
+        addDoc(collection(db, 'rooms', roomCode, 'reactions'), payload)
+      );
+    });
   } catch (error) {
     if (error instanceof WriteTimeoutError) throw error;
     handleFirestoreError(
@@ -1342,15 +1453,16 @@ export async function sendRoomReaction(
 
 export async function closeLudoRoom(roomCode: string): Promise<void> {
   try {
-    await withWriteTimeout(
-      withClockDriftRetry(auth.currentUser?.uid, undefined, () =>
-        updateDoc(doc(db, 'rooms', roomCode), {
-          status: 'closed',
-          expiresAt: buildExpiresAt(CLOSED_ROOM_TTL_MS),
-          updatedAt: serverTimestamp(),
-        })
-      )
-    );
+    await withClockDriftRetry(auth.currentUser?.uid, undefined, (includeExpiresAt) => {
+      const payload: Record<string, unknown> = {
+        status: 'closed',
+        updatedAt: serverTimestamp(),
+      };
+      if (includeExpiresAt) {
+        payload.expiresAt = buildExpiresAt(CLOSED_ROOM_TTL_MS);
+      }
+      return withWriteTimeout(updateDoc(doc(db, 'rooms', roomCode), payload));
+    });
     if (getActiveRoomCode() === roomCode) {
       setActiveRoomCode(null);
     }
@@ -1365,15 +1477,18 @@ export async function syncMemberProfileInRoom(
   profile: UserProfile
 ): Promise<void> {
   try {
-    await withWriteTimeout(
-      withClockDriftRetry(profile.uid, profile, () =>
-        updateDoc(doc(db, 'rooms', roomCode, 'members', profile.uid), {
-          displayName: sanitizeName(profile.displayName),
-          avatarData: sanitizeAvatar(profile.avatarData),
-          expiresAt: buildExpiresAt(ROOM_TTL_MS),
-        })
-      )
-    );
+    await withClockDriftRetry(profile.uid, profile, (includeExpiresAt) => {
+      const payload: Record<string, unknown> = {
+        displayName: sanitizeName(profile.displayName),
+        avatarData: sanitizeAvatar(profile.avatarData),
+      };
+      if (includeExpiresAt) {
+        payload.expiresAt = buildExpiresAt(ROOM_TTL_MS);
+      }
+      return withWriteTimeout(
+        updateDoc(doc(db, 'rooms', roomCode, 'members', profile.uid), payload)
+      );
+    });
   } catch {
     // Non-critical if user already left or slow network
   }
@@ -1396,16 +1511,29 @@ export async function writeRoomPresence(
   online: boolean
 ): Promise<void> {
   try {
-    await withWriteTimeout(
-      withClockDriftRetry(uid, undefined, () =>
-        setDoc(doc(db, 'rooms', roomCode, 'presence', uid), {
-          uid,
+    await withClockDriftRetry(uid, undefined, async (includeExpiresAt) => {
+      const presenceRef = doc(db, 'rooms', roomCode, 'presence', uid);
+      const snap = await withWriteTimeout(getDoc(presenceRef));
+      if (snap.exists()) {
+        const patch: Record<string, unknown> = {
           online,
           lastSeenAt: serverTimestamp(),
-          expiresAt: buildExpiresAt(ROOM_TTL_MS),
-        })
-      )
-    );
+        };
+        if (includeExpiresAt) {
+          patch.expiresAt = buildExpiresAt(ROOM_TTL_MS);
+        }
+        return withWriteTimeout(updateDoc(presenceRef, patch));
+      }
+      const payload: Record<string, unknown> = {
+        uid,
+        online,
+        lastSeenAt: serverTimestamp(),
+      };
+      if (includeExpiresAt) {
+        payload.expiresAt = buildExpiresAt(ROOM_TTL_MS);
+      }
+      return withWriteTimeout(setDoc(presenceRef, payload));
+    });
   } catch {
     // Non-critical heartbeat failure (offline or leaving room)
   }
