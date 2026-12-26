@@ -1156,24 +1156,29 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   // LOBBY SCREEN (Create Ludo -> Room Code, Copy, WhatsApp, 2-4 Players, Kick, Host Start)
   if (room.roundState === 'lobby') {
     return (
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <section className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-7 space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Room Lobby · {room.memberUids.length}/4 Players Joined
+      <div className="max-w-xl mx-auto space-y-4 pb-20">
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-4 shadow-sm">
+          
+          {/* Compact Header */}
+          <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 font-mono-tabular tracking-wider">
+                ROOM
               </span>
-              <h2 className="mt-0.5 text-2xl font-extrabold font-mono-tabular tracking-wider text-slate-900 dark:text-white">
+              <span className="text-xl sm:text-2xl font-extrabold font-mono-tabular tracking-wider text-slate-900 dark:text-white">
                 {room.roomCode}
-              </h2>
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">
+                ({room.memberUids.length}/4)
+              </span>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={onToggleSound}
                 aria-label="Toggle sound"
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
               </button>
@@ -1181,84 +1186,55 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                 type="button"
                 disabled={busy}
                 onClick={() => setShowLeaveConfirm(true)}
-                className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50 transition-colors"
               >
-                <ArrowLeft className="w-4 h-4" />
+                <ArrowLeft className="w-3.5 h-3.5" />
                 <span>Home</span>
               </button>
             </div>
           </div>
 
-          {/* Copy Code, Copy Link, and WhatsApp Direct Invite */}
-          <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-4 space-y-3">
-            <div className="text-xs font-medium text-slate-600 dark:text-slate-300">
-              Share this Room Code or WhatsApp invite link so friends join directly:
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => handleCopy('code', room.roomCode)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-900 dark:text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
-              >
-                {copiedType === 'code' ? (
-                  <Check className="w-4 h-4 text-emerald-600" />
-                ) : (
-                  <Copy className="w-4 h-4" />
-                )}
-                <span>{copiedType === 'code' ? 'Code Copied' : `Copy ${room.roomCode}`}</span>
-              </button>
+          {/* Compact Action Row: Copy Code, Copy Link, WhatsApp */}
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => handleCopy('code', room.roomCode)}
+              className="min-h-[38px] px-2 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-900 dark:text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 truncate cursor-pointer transition-colors"
+            >
+              {copiedType === 'code' ? <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <Copy className="w-3.5 h-3.5 shrink-0" />}
+              <span className="truncate">{copiedType === 'code' ? 'Copied' : `Copy ${room.roomCode}`}</span>
+            </button>
 
-              <button
-                type="button"
-                onClick={() => handleCopy('link', inviteUrl)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-900 dark:text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
-              >
-                {copiedType === 'link' ? (
-                  <Check className="w-4 h-4 text-emerald-600" />
-                ) : (
-                  <Copy className="w-4 h-4" />
-                )}
-                <span>{copiedType === 'link' ? 'Link Copied' : 'Copy Link'}</span>
-              </button>
+            <button
+              type="button"
+              onClick={() => handleCopy('link', inviteUrl)}
+              className="min-h-[38px] px-2 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-900 dark:text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 truncate cursor-pointer transition-colors"
+            >
+              {copiedType === 'link' ? <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <Copy className="w-3.5 h-3.5 shrink-0" />}
+              <span className="truncate">{copiedType === 'link' ? 'Copied' : 'Copy Link'}</span>
+            </button>
 
-              <a
-                href={whatsappShareUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#25D366] hover:bg-[#1fb858] text-slate-950 text-xs font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  className="w-4 h-4 fill-current shrink-0"
-                  aria-hidden="true"
-                >
-                  <path d="M20.52 3.48A11.86 11.86 0 0 0 12.06 0C5.5 0 .16 5.33.16 11.9c0 2.1.55 4.15 1.6 5.96L0 24l6.33-1.66a11.85 11.85 0 0 0 5.73 1.46h.01c6.56 0 11.9-5.34 11.9-11.9 0-3.18-1.24-6.17-3.45-8.42Zm-8.46 18.32h-.01a9.9 9.9 0 0 1-5.04-1.38l-.36-.21-3.76.98 1-3.66-.24-.38a9.87 9.87 0 0 1-1.51-5.26c0-5.45 4.44-9.89 9.9-9.89 2.64 0 5.13 1.03 7 2.9a9.84 9.84 0 0 1 2.9 7c0 5.45-4.44 9.9-9.88 9.9Zm5.42-7.4c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.17-.17.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.48-.89-.79-1.49-1.77-1.66-2.07-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.08-.15-.67-1.62-.92-2.22-.24-.58-.49-.5-.67-.5h-.57c-.2 0-.52.07-.8.37-.27.3-1.05 1.02-1.05 2.5s1.08 2.9 1.23 3.1c.15.2 2.12 3.24 5.14 4.54.72.31 1.28.5 1.72.64.72.23 1.38.2 1.9.12.58-.09 1.76-.72 2.01-1.41.25-.7.25-1.3.17-1.42-.07-.12-.27-.2-.57-.35Z" />
-                </svg>
-                <span>Invite on WhatsApp</span>
-              </a>
-            </div>
-            {isPrivateDevPreview && (
-              <p className="text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
-                Note: You are currently on a private preview link (<code>ais-dev-...</code>). Friends can only open links from your <strong>Shared / Published</strong> app URL.
-              </p>
-            )}
+            <a
+              href={whatsappShareUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-[38px] px-2 py-2 rounded-xl bg-[#25D366] hover:bg-[#1fb858] text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-1.5 truncate transition-colors shadow-xs cursor-pointer"
+            >
+              <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true">
+                <path d="M20.52 3.48A11.86 11.86 0 0 0 12.06 0C5.5 0 .16 5.33.16 11.9c0 2.1.55 4.15 1.6 5.96L0 24l6.33-1.66a11.85 11.85 0 0 0 5.73 1.46h.01c6.56 0 11.9-5.34 11.9-11.9 0-3.18-1.24-6.17-3.45-8.42Zm-8.46 18.32h-.01a9.9 9.9 0 0 1-5.04-1.38l-.36-.21-3.76.98 1-3.66-.24-.38a9.87 9.87 0 0 1-1.51-5.26c0-5.45 4.44-9.89 9.9-9.89 2.64 0 5.13 1.03 7 2.9a9.84 9.84 0 0 1 2.9 7c0 5.45-4.44 9.9-9.88 9.9Zm5.42-7.4c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.17-.17.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.48-.89-.79-1.49-1.77-1.66-2.07-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.08-.15-.67-1.62-.92-2.22-.24-.58-.49-.5-.67-.5h-.57c-.2 0-.52.07-.8.37-.27.3-1.05 1.02-1.05 2.5s1.08 2.9 1.23 3.1c.15.2 2.12 3.24 5.14 4.54.72.31 1.28.5 1.72.64.72.23 1.38.2 1.9.12.58-.09 1.76-.72 2.01-1.41.25-.7.25-1.3.17-1.42-.07-.12-.27-.2-.57-.35Z" />
+              </svg>
+              <span className="truncate">WhatsApp</span>
+            </a>
           </div>
 
-          {/* Seated Players & Color Selection */}
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
-              <span className="inline-flex items-center gap-1.5">
-                <Users className="w-4 h-4" />
-                Choose Your Color
-              </span>
-              <span>
-                {myColor
-                  ? `Your color: ${COLOR_LABELS[myColor]} · Tap an open color`
-                  : 'Tap an open color'}
-              </span>
+          {/* 2x2 Player Colors Grid */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400 px-0.5">
+              <span>Choose Color</span>
+              <span>{myColor ? `Selected: ${COLOR_LABELS[myColor]}` : 'Tap open slot'}</span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-2 gap-2.5">
               {PLAYER_ORDER.map((color) => {
                 const uid = room.seats[color];
                 const theme = COLOR_THEMES[color];
@@ -1275,22 +1251,18 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                       disabled={busy}
                       onClick={() => handleSelectSeatColor(color)}
                       aria-label={`Choose ${COLOR_LABELS[color]} color`}
-                      className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 hover:border-slate-400 dark:hover:border-slate-500 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 active:scale-[0.99] p-3.5 min-h-[68px] flex items-center justify-between gap-3 text-left transition-all cursor-pointer disabled:opacity-50"
+                      className={`rounded-xl border border-dashed p-3 min-h-[64px] flex flex-col justify-between text-left transition-all cursor-pointer disabled:opacity-50 ${
+                        myColor === color
+                          ? 'border-emerald-500 bg-emerald-50/60 dark:bg-emerald-950/40 ring-1 ring-emerald-500'
+                          : 'border-slate-300 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-900/40 hover:border-slate-400'
+                      }`}
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div
-                          className={`w-10 h-10 rounded-xl ${theme.bg} text-white flex items-center justify-center font-bold text-sm shrink-0 opacity-90`}
-                        >
-                          {COLOR_LABELS[color][0]}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                            {COLOR_LABELS[color]}
-                          </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400">
-                            Available · Tap to choose
-                          </div>
-                        </div>
+                      <div className="flex items-center justify-between">
+                        <span className={`w-3 h-3 rounded-full ${theme.bg}`} />
+                        <span className="text-[10px] font-medium text-slate-400">Open</span>
+                      </div>
+                      <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                        {COLOR_LABELS[color]}
                       </div>
                     </button>
                   );
@@ -1299,67 +1271,49 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                 return (
                   <div
                     key={color}
-                    aria-disabled="true"
-                    className={`rounded-xl border p-3.5 min-h-[68px] flex items-center justify-between gap-3 ${
-                      theme.border
-                    } ${theme.softBg} ${isMe ? 'ring-2 ring-slate-900/20 dark:ring-white/25' : ''}`}
+                    className={`rounded-xl border p-3 min-h-[64px] flex flex-col justify-between ${theme.border} ${theme.softBg} ${
+                      isMe ? 'ring-2 ring-emerald-500/50 shadow-xs' : ''
+                    }`}
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      {playerAvatar ? (
-                        <img
-                          src={playerAvatar}
-                          alt={playerName || COLOR_LABELS[color]}
-                          className={`w-10 h-10 rounded-xl object-cover border-2 ${theme.border} shrink-0`}
-                        />
-                      ) : (
-                        <div
-                          className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 ${theme.bg} text-white`}
-                        >
-                          {initial}
-                        </div>
-                      )}
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                          {playerName}
-                          {isMe ? ' (You)' : ''}
-                        </div>
-                        <div className="text-xs text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                          <span className={`w-2 h-2 rounded-full ${theme.bg}`} />
-                          <span>{COLOR_LABELS[color]}</span>
-                          {uid === room.hostUid && (
-                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                              · Host
-                            </span>
-                          )}
-                          {uid === room.hostUid &&
-                            presenceTick >= 0 &&
-                            isHostUidOffline(uid) && (
-                              <span className="text-amber-600 dark:text-amber-400">
-                                · Offline
-                              </span>
-                            )}
-                          {!isMe && (
-                            <span className="text-slate-500 dark:text-slate-400">
-                              · Taken
-                            </span>
-                          )}
-                        </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {playerAvatar ? (
+                          <img
+                            src={playerAvatar}
+                            alt={playerName || COLOR_LABELS[color]}
+                            className="w-6 h-6 rounded-lg object-cover shrink-0"
+                          />
+                        ) : (
+                          <div className={`w-6 h-6 rounded-lg flex items-center justify-center text-[11px] font-bold ${theme.bg} text-white shrink-0`}>
+                            {initial}
+                          </div>
+                        )}
+                        <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          {playerName} {isMe ? '(You)' : ''}
+                        </span>
                       </div>
+
+                      {isHost && !isMe && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setKickTarget({ uid, name: playerName || COLOR_LABELS[color] })}
+                          aria-label={`Kick ${playerName}`}
+                          className="p-1 rounded-md text-rose-600 hover:bg-rose-100 dark:hover:bg-rose-950/50 shrink-0 cursor-pointer"
+                        >
+                          <UserX className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
 
-                    {isHost && !isMe && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => setKickTarget({ uid, name: playerName || COLOR_LABELS[color] })}
-                        title="Remove player"
-                        aria-label={`Kick ${playerName}`}
-                        className="min-h-[38px] px-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                      >
-                        <UserX className="w-3.5 h-3.5" />
-                        <span>Kick</span>
-                      </button>
-                    )}
+                    <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 pt-1">
+                      <span className="font-semibold">{COLOR_LABELS[color]}</span>
+                      {uid === room.hostUid ? (
+                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Host</span>
+                      ) : (
+                        <span className="text-slate-400">Ready</span>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -1367,10 +1321,10 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           </div>
 
           {actionError && (
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+            <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800">
+              <span className="text-xs font-medium text-rose-700 dark:text-rose-300 truncate">
                 {actionError}
-              </p>
+              </span>
               {hasLobbyRetry && !busy && (
                 <button
                   type="button"
@@ -1383,25 +1337,25 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
             </div>
           )}
 
-          {/* Host Start / Guest Wait + Leave */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          {/* Bottom Actions: Start Game & Leave */}
+          <div className="flex items-center gap-2 pt-1">
             {isHost ? (
               <button
                 type="button"
                 disabled={room.memberUids.length < 2 || busy}
                 onClick={() => handleStartOrRematch(false)}
-                className="min-h-[48px] px-6 py-2.5 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap"
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer"
               >
-                <Play className="w-4 h-4" />
+                <Play className="w-4 h-4 fill-current" />
                 <span>
                   {room.memberUids.length < 2
-                    ? 'Waiting for 1 more player...'
+                    ? 'Need 1+ Players to Start'
                     : 'Start Match'}
                 </span>
               </button>
             ) : (
-              <div className="text-sm font-medium text-slate-600 dark:text-slate-300">
-                Waiting for host to start the match...
+              <div className="flex-1 text-xs font-medium text-slate-500 dark:text-slate-400 text-center py-2">
+                Waiting for host to start...
               </div>
             )}
 
@@ -1409,36 +1363,13 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               type="button"
               disabled={busy}
               onClick={handleLeaveOrClose}
-              className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
-              <span>{isHost ? 'Close Room' : 'Leave Room'}</span>
+              <span>{isHost ? 'Close' : 'Leave'}</span>
             </button>
           </div>
-        </section>
-
-        {/* Right: Board Preview & Rules Summary */}
-        <section className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
-          <div className="w-full max-w-[260px] mx-auto aspect-square rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white p-[2%]">
-            <div
-              style={{ transform: `rotate(${boardRotationDeg}deg)` }}
-              className="w-full h-full will-change-transform transition-transform duration-300 ease-out"
-            >
-              <LudoBoardSvg uprightRotationDeg={-boardRotationDeg} />
-            </div>
-          </div>
-          <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            <div className="font-semibold text-slate-900 dark:text-white text-sm">
-              House Rules Active
-            </div>
-            <ul className="space-y-1">
-              <li>• Roll 6 to exit your yard; 3 consecutive 6s forfeit your turn.</li>
-              <li>• 🔒 Home Gate: Capture at least 1 opponent token before entering your Home lane.</li>
-              <li>• Choose any open corner color in the lobby before the match starts.</li>
-              <li>• Exact roll required to enter center Home; 25s turn timer with auto-move.</li>
-            </ul>
-          </div>
-        </section>
+        </div>
 
         {showLeaveConfirm && (
           <div
