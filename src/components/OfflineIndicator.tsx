@@ -7,7 +7,7 @@ interface OfflineIndicatorProps {
 }
 
 export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({
-  message = 'You are offline. Play Practice vs Bots or reconnect to sync rooms.',
+  message = 'You are offline. Reconnect to sync your live Ludo room.',
 }) => {
   const isOnline = useOnlineStatus();
 

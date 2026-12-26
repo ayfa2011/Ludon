@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -13,11 +14,68 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import { LudoRoomDoc, PlayerColor, UserProfile } from '../types';
 import {
   assignOppositeCornerSeats,
+  COLOR_LABELS,
+  getLegalTokenIds,
   getNextActiveColor,
+  pickBestMoveTokenId,
   PLAYER_ORDER,
+  resolveLudoMove,
 } from '../utils/ludoEngine';
 
 export const TURN_DURATION_MS = 25000;
+
+let serverClockOffsetMs = 0;
+let serverClockCalibrated = false;
+
+export function calibrateServerClockOffset(
+  serverTimeMs: number,
+  localReferenceMs = Date.now()
+) {
+  if (!Number.isFinite(serverTimeMs) || serverTimeMs <= 0) return;
+  const nextOffset = serverTimeMs - localReferenceMs;
+  if (!serverClockCalibrated) {
+    serverClockOffsetMs = nextOffset;
+    serverClockCalibrated = true;
+    return;
+  }
+  // Smooth small jitter, snap on noticeable device clock drift
+  if (Math.abs(nextOffset - serverClockOffsetMs) > 2500) {
+    serverClockOffsetMs = nextOffset;
+  } else {
+    serverClockOffsetMs = serverClockOffsetMs * 0.6 + nextOffset * 0.4;
+  }
+}
+
+export function getEstimatedServerNowMs(): number {
+  return Date.now() + serverClockOffsetMs;
+}
+
+export function isServerClockCalibrated(): boolean {
+  return serverClockCalibrated;
+}
+
+export function formatFirestoreErrorMessage(
+  error: unknown,
+  fallback: string
+): string {
+  if (!(error instanceof Error) || !error.message) return fallback;
+  try {
+    const parsed = JSON.parse(error.message) as { error?: string };
+    if (parsed && typeof parsed.error === 'string') {
+      const lower = parsed.error.toLowerCase();
+      if (lower.includes('permission')) {
+        return 'Sync check failed. Reconnecting to room...';
+      }
+      if (lower.includes('offline') || lower.includes('network')) {
+        return 'Network unavailable. Retrying sync...';
+      }
+      return parsed.error;
+    }
+  } catch {
+    // Plain error message
+  }
+  return error.message;
+}
 
 const PROFILE_STORAGE_KEY = 'ludo_saved_profile_v1';
 const ACTIVE_ROOM_KEY = 'ludo_active_room_v1';
@@ -167,7 +225,6 @@ function emptyCaptures(): Record<PlayerColor, number> {
 
 export async function createLudoRoom(profile: UserProfile): Promise<string> {
   const cleanName = sanitizeName(profile.displayName);
-  const cleanAvatar = profile.avatarData.slice(0, 45000);
 
   for (let attempt = 0; attempt < 5; attempt++) {
     const roomCode = generateRoomCode();
@@ -196,7 +253,7 @@ export async function createLudoRoom(profile: UserProfile): Promise<string> {
       diceValue: 6,
       awaitingMove: false,
       consecutiveSixes: 0,
-      turnDeadlineMs: Date.now() + TURN_DURATION_MS,
+      turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
       lastEvent: `${cleanName} created room ${roomCode}`.slice(0, 140),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -205,7 +262,7 @@ export async function createLudoRoom(profile: UserProfile): Promise<string> {
     batch.set(doc(db, 'rooms', roomCode, 'members', profile.uid), {
       uid: profile.uid,
       displayName: cleanName,
-      avatarData: cleanAvatar,
+      avatarData: '',
       joinedAt: serverTimestamp(),
     });
 
@@ -231,86 +288,87 @@ export async function joinLudoRoom(
   }
 
   const roomRef = doc(db, 'rooms', roomCode);
-  let snap;
-  try {
-    snap = await getDoc(roomRef);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, `rooms/${roomCode}`);
-  }
-
-  if (!snap.exists()) {
-    throw new Error(`Room "${roomCode}" was not found.`);
-  }
-
-  const room = snap.data() as LudoRoomDoc;
-  if (room.status === 'closed') {
-    throw new Error(`Room "${roomCode}" has been closed by the host.`);
-  }
-
-  const cleanName = sanitizeName(profile.displayName);
-  const cleanAvatar = profile.avatarData.slice(0, 45000);
   const memberRef = doc(db, 'rooms', roomCode, 'members', profile.uid);
-
-  // Rejoin seamlessly if already a member
-  if (room.memberUids.includes(profile.uid)) {
-    try {
-      await updateDoc(memberRef, {
-        displayName: cleanName,
-        avatarData: cleanAvatar,
-      });
-    } catch {
-      // Ignore if member doc needs creation or unchanged
-    }
-    setActiveRoomCode(roomCode);
-    return roomCode;
-  }
-
-  if (room.roundState !== 'lobby') {
-    throw new Error('This match has already started. Ask the host for a new room.');
-  }
-
-  if (room.memberUids.length >= 4) {
-    throw new Error('This room already has the maximum of 4 players.');
-  }
-
-  const nextMembers = [...room.memberUids, profile.uid];
-  const nextSeats = assignOppositeCornerSeats(nextMembers);
+  const cleanName = sanitizeName(profile.displayName);
 
   try {
-    await updateDoc(roomRef, {
-      memberUids: nextMembers,
-      seats: nextSeats,
-      turnColor: 'red',
-      lastEvent: `${cleanName} joined the room`.slice(0, 140),
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) {
+        throw new Error(`Room "${roomCode}" was not found.`);
+      }
+
+      const room = snap.data() as LudoRoomDoc;
+      if (room.status === 'closed') {
+        throw new Error(`Room "${roomCode}" has been closed by the host.`);
+      }
+
+      const memberSnap = await tx.get(memberRef);
+
+      if (room.memberUids.includes(profile.uid)) {
+        if (memberSnap.exists()) {
+          tx.update(memberRef, {
+            displayName: cleanName,
+            avatarData: '',
+          });
+        } else {
+          tx.set(memberRef, {
+            uid: profile.uid,
+            displayName: cleanName,
+            avatarData: '',
+            joinedAt: serverTimestamp(),
+          });
+        }
+        return;
+      }
+
+      if (room.roundState !== 'lobby') {
+        throw new Error('This match has already started. Ask the host for a new room.');
+      }
+
+      if (room.memberUids.length >= 4) {
+        throw new Error('This room already has the maximum of 4 players.');
+      }
+
+      const nextMembers = [...room.memberUids, profile.uid];
+      const nextSeats = assignOppositeCornerSeats(nextMembers);
+
+      tx.update(roomRef, {
+        memberUids: nextMembers,
+        seats: nextSeats,
+        turnColor: 'red',
+        lastEvent: `${cleanName} joined the room`.slice(0, 140),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (memberSnap.exists()) {
+        tx.update(memberRef, {
+          displayName: cleanName,
+          avatarData: '',
+        });
+      } else {
+        tx.set(memberRef, {
+          uid: profile.uid,
+          displayName: cleanName,
+          avatarData: '',
+          joinedAt: serverTimestamp(),
+        });
+      }
     });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomCode}`);
-  }
 
-  try {
-    const memberSnap = await getDoc(memberRef);
-    if (memberSnap.exists()) {
-      await updateDoc(memberRef, {
-        displayName: cleanName,
-        avatarData: cleanAvatar,
-      });
-    } else {
-      await setDoc(memberRef, {
-        uid: profile.uid,
-        displayName: cleanName,
-        avatarData: cleanAvatar,
-        joinedAt: serverTimestamp(),
-      });
-    }
     setActiveRoomCode(roomCode);
     return roomCode;
   } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.WRITE,
-      `rooms/${roomCode}/members/${profile.uid}`
-    );
+    if (
+      error instanceof Error &&
+      (error.message.includes('was not found') ||
+        error.message.includes('has been closed') ||
+        error.message.includes('already started') ||
+        error.message.includes('maximum of 4'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `rooms/${roomCode}`);
   }
 }
 
@@ -321,24 +379,40 @@ export async function startOrRematchRoom(
   if (room.memberUids.length < 2) {
     throw new Error('At least 2 players are required to start.');
   }
-  const seats = assignOppositeCornerSeats(room.memberUids);
-  const firstColor = PLAYER_ORDER.find((c) => Boolean(seats[c])) ?? 'red';
 
+  const roomRef = doc(db, 'rooms', room.roomCode);
   try {
-    await updateDoc(doc(db, 'rooms', room.roomCode), {
-      roundState: 'active',
-      roundNumber: isRematch ? room.roundNumber + 1 : room.roundNumber,
-      seats,
-      tokens: emptyTokens(),
-      captures: emptyCaptures(),
-      placements: [],
-      turnColor: firstColor,
-      diceValue: 6,
-      awaitingMove: false,
-      consecutiveSixes: 0,
-      turnDeadlineMs: Date.now() + TURN_DURATION_MS,
-      lastEvent: isRematch ? 'Rematch started!' : 'Match started!',
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) {
+        throw new Error('Room no longer exists.');
+      }
+      const latest = snap.data() as LudoRoomDoc;
+      if (latest.status === 'closed') {
+        throw new Error('This room has been closed.');
+      }
+      if (latest.memberUids.length < 2) {
+        throw new Error('At least 2 players are required to start.');
+      }
+
+      const seats = assignOppositeCornerSeats(latest.memberUids);
+      const firstColor = PLAYER_ORDER.find((c) => Boolean(seats[c])) ?? 'red';
+
+      tx.update(roomRef, {
+        roundState: 'active',
+        roundNumber: isRematch ? latest.roundNumber + 1 : latest.roundNumber,
+        seats,
+        tokens: emptyTokens(),
+        captures: emptyCaptures(),
+        placements: [],
+        turnColor: firstColor,
+        diceValue: 6,
+        awaitingMove: false,
+        consecutiveSixes: 0,
+        turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
+        lastEvent: isRematch ? 'Rematch started!' : 'Match started!',
+        updatedAt: serverTimestamp(),
+      });
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.roomCode}`);
@@ -351,94 +425,389 @@ export async function kickOrLeaveRoom(
   targetName: string,
   isKick: boolean
 ): Promise<void> {
-  const nextMembers = room.memberUids.filter((u) => u !== targetUid);
-  if (nextMembers.length === 0) {
-    try {
-      await updateDoc(doc(db, 'rooms', room.roomCode), {
-        status: 'closed',
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.roomCode}`);
-    }
-    return;
-  }
-
-  let nextSeats: Record<PlayerColor, string | null>;
-  let nextRoundState = room.roundState;
-  let nextPlacements = [...room.placements];
-  let nextTurnColor = room.turnColor;
-
-  if (room.roundState === 'lobby') {
-    nextSeats = assignOppositeCornerSeats(nextMembers);
-    nextTurnColor = PLAYER_ORDER.find((c) => Boolean(nextSeats[c])) ?? 'red';
-  } else {
-    nextSeats = { ...room.seats };
-    for (const c of PLAYER_ORDER) {
-      if (nextSeats[c] === targetUid) {
-        nextSeats[c] = null;
-      }
-    }
-    const remainingColors = PLAYER_ORDER.filter((c) => Boolean(nextSeats[c]));
-    if (remainingColors.length === 1 && room.roundState === 'active') {
-      if (!nextPlacements.includes(remainingColors[0])) {
-        nextPlacements.push(remainingColors[0]);
-      }
-      nextRoundState = 'round_over';
-    } else if (!nextSeats[room.turnColor]) {
-      nextTurnColor = getNextActiveColor(nextSeats, nextPlacements, room.turnColor);
-    }
-  }
-
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'rooms', room.roomCode), {
-    memberUids: nextMembers,
-    seats: nextSeats,
-    turnColor: nextTurnColor,
-    roundState: nextRoundState,
-    placements: nextPlacements,
-    lastEvent: (isKick
-      ? `${targetName} was removed by host`
-      : `${targetName} left the room`
-    ).slice(0, 140),
-    updatedAt: serverTimestamp(),
-  });
-  batch.delete(doc(db, 'rooms', room.roomCode, 'members', targetUid));
+  const roomRef = doc(db, 'rooms', room.roomCode);
+  const memberRef = doc(db, 'rooms', room.roomCode, 'members', targetUid);
 
   try {
-    await batch.commit();
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return;
+      const latest = snap.data() as LudoRoomDoc;
+      if (latest.status === 'closed') return;
+      if (!latest.memberUids.includes(targetUid)) return;
+
+      const nextMembers = latest.memberUids.filter((u) => u !== targetUid);
+      if (nextMembers.length === 0) {
+        tx.update(roomRef, {
+          status: 'closed',
+          updatedAt: serverTimestamp(),
+        });
+        return;
+      }
+
+      let nextSeats: Record<PlayerColor, string | null>;
+      let nextRoundState = latest.roundState;
+      const nextPlacements = [...latest.placements];
+      let nextTurnColor = latest.turnColor;
+      let shouldResetTurnFlags = false;
+
+      if (latest.roundState === 'lobby') {
+        nextSeats = assignOppositeCornerSeats(nextMembers);
+        nextTurnColor = PLAYER_ORDER.find((c) => Boolean(nextSeats[c])) ?? 'red';
+      } else {
+        nextSeats = { ...latest.seats };
+        for (const c of PLAYER_ORDER) {
+          if (nextSeats[c] === targetUid) {
+            nextSeats[c] = null;
+          }
+        }
+        const remainingColors = PLAYER_ORDER.filter((c) => Boolean(nextSeats[c]));
+        if (remainingColors.length === 1 && latest.roundState === 'active') {
+          if (!nextPlacements.includes(remainingColors[0])) {
+            nextPlacements.push(remainingColors[0]);
+          }
+          nextRoundState = 'round_over';
+          shouldResetTurnFlags = true;
+        } else if (!nextSeats[latest.turnColor]) {
+          nextTurnColor = getNextActiveColor(
+            nextSeats,
+            nextPlacements,
+            latest.turnColor
+          );
+          shouldResetTurnFlags = true;
+        }
+      }
+
+      const updatePayload: Record<string, unknown> = {
+        memberUids: nextMembers,
+        seats: nextSeats,
+        turnColor: nextTurnColor,
+        roundState: nextRoundState,
+        placements: nextPlacements,
+        lastEvent: (isKick
+          ? `${targetName} was removed by host`
+          : `${targetName} left the room`
+        ).slice(0, 140),
+        updatedAt: serverTimestamp(),
+      };
+
+      if (shouldResetTurnFlags) {
+        updatePayload.awaitingMove = false;
+        updatePayload.consecutiveSixes = 0;
+        updatePayload.turnDeadlineMs = Math.round(
+          getEstimatedServerNowMs() + TURN_DURATION_MS
+        );
+      }
+
+      tx.update(roomRef, updatePayload);
+      tx.delete(memberRef);
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.roomCode}`);
   }
 }
 
-export async function updateRoomTurn(
-  roomCode: string,
-  patch: Partial<
-    Pick<
-      LudoRoomDoc,
-      | 'tokens'
-      | 'captures'
-      | 'placements'
-      | 'roundState'
-      | 'turnColor'
-      | 'diceValue'
-      | 'awaitingMove'
-      | 'consecutiveSixes'
-      | 'turnDeadlineMs'
-      | 'lastEvent'
-    >
-  >
-): Promise<void> {
-  const payload: Record<string, unknown> = {
-    ...patch,
-    updatedAt: serverTimestamp(),
-  };
-  if (patch.lastEvent !== undefined) {
-    payload.lastEvent = patch.lastEvent.slice(0, 140);
-  }
+export async function commitDiceRollTransaction(params: {
+  roomCode: string;
+  expectedTurnColor: PlayerColor;
+  expectedTurnDeadlineMs: number;
+  isAuto: boolean;
+  rolled: number;
+  resolvePlayerName: (uid: string | null | undefined, color: PlayerColor) => string;
+}): Promise<{ committed: boolean }> {
+  const {
+    roomCode,
+    expectedTurnColor,
+    expectedTurnDeadlineMs,
+    isAuto,
+    rolled,
+    resolvePlayerName,
+  } = params;
+
+  const roomRef = doc(db, 'rooms', roomCode);
   try {
-    await updateDoc(doc(db, 'rooms', roomCode), payload);
+    const committed = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return false;
+      const room = snap.data() as LudoRoomDoc;
+
+      if (
+        room.status !== 'open' ||
+        room.roundState !== 'active' ||
+        room.awaitingMove !== false ||
+        room.turnColor !== expectedTurnColor
+      ) {
+        return false;
+      }
+
+      if (isAuto && room.turnDeadlineMs !== expectedTurnDeadlineMs) {
+        return false;
+      }
+
+      const turnUid = room.seats[room.turnColor];
+      const playerName = resolvePlayerName(turnUid, room.turnColor);
+      const nextSixes = rolled === 6 ? room.consecutiveSixes + 1 : 0;
+      const nextDeadline = Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS);
+
+      if (nextSixes >= 3) {
+        const nextTurn = getNextActiveColor(
+          room.seats,
+          room.placements,
+          room.turnColor
+        );
+        tx.update(roomRef, {
+          diceValue: rolled,
+          awaitingMove: false,
+          consecutiveSixes: 0,
+          turnColor: nextTurn,
+          turnDeadlineMs: nextDeadline,
+          lastEvent: `${playerName} rolled three 6s — turn forfeited`.slice(0, 140),
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      }
+
+      const legal = getLegalTokenIds(
+        room.tokens,
+        room.turnColor,
+        rolled,
+        room.captures[room.turnColor] ?? 0
+      );
+
+      if (legal.length === 0) {
+        const nextTurn = getNextActiveColor(
+          room.seats,
+          room.placements,
+          room.turnColor
+        );
+        tx.update(roomRef, {
+          diceValue: rolled,
+          awaitingMove: false,
+          consecutiveSixes: 0,
+          turnColor: nextTurn,
+          turnDeadlineMs: nextDeadline,
+          lastEvent: `${playerName} rolled ${rolled} — no moves`.slice(0, 140),
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      }
+
+      if (isAuto || legal.length === 1) {
+        const autoTokenId =
+          legal.length === 1
+            ? legal[0]
+            : pickBestMoveTokenId(
+                room.tokens,
+                room.turnColor,
+                rolled,
+                room.captures
+              ) ?? legal[0];
+        const resolution = resolveLudoMove({
+          tokens: room.tokens,
+          captures: room.captures,
+          placements: room.placements,
+          seats: room.seats,
+          color: room.turnColor,
+          tokenId: autoTokenId,
+          dice: rolled,
+          consecutiveSixes: nextSixes,
+          playerName,
+        });
+        if (!resolution) return false;
+
+        tx.update(roomRef, {
+          diceValue: rolled,
+          tokens: resolution.nextTokens,
+          captures: resolution.nextCaptures,
+          placements: resolution.nextPlacements,
+          roundState: resolution.nextRoundState,
+          turnColor: resolution.nextTurnColor,
+          awaitingMove: false,
+          consecutiveSixes: resolution.nextConsecutiveSixes,
+          turnDeadlineMs: nextDeadline,
+          lastEvent: (isAuto
+            ? `Timeout auto-move: ${resolution.eventText}`
+            : resolution.eventText
+          ).slice(0, 140),
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      }
+
+      tx.update(roomRef, {
+        diceValue: rolled,
+        awaitingMove: true,
+        consecutiveSixes: nextSixes,
+        turnDeadlineMs: nextDeadline,
+        lastEvent: `${playerName} rolled ${rolled}`.slice(0, 140),
+        updatedAt: serverTimestamp(),
+      });
+      return true;
+    });
+
+    return { committed };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomCode}`);
+  }
+}
+
+export async function commitTokenMoveTransaction(params: {
+  roomCode: string;
+  expectedTurnColor: PlayerColor;
+  expectedDiceValue: number;
+  expectedTurnDeadlineMs: number;
+  tokenId: number;
+  isAuto: boolean;
+  resolvePlayerName: (uid: string | null | undefined, color: PlayerColor) => string;
+}): Promise<{ committed: boolean }> {
+  const {
+    roomCode,
+    expectedTurnColor,
+    expectedDiceValue,
+    expectedTurnDeadlineMs,
+    tokenId,
+    isAuto,
+    resolvePlayerName,
+  } = params;
+
+  const roomRef = doc(db, 'rooms', roomCode);
+  try {
+    const committed = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return false;
+      const room = snap.data() as LudoRoomDoc;
+
+      if (
+        room.status !== 'open' ||
+        room.roundState !== 'active' ||
+        room.awaitingMove !== true ||
+        room.turnColor !== expectedTurnColor ||
+        room.diceValue !== expectedDiceValue
+      ) {
+        return false;
+      }
+
+      if (isAuto && room.turnDeadlineMs !== expectedTurnDeadlineMs) {
+        return false;
+      }
+
+      const turnUid = room.seats[room.turnColor];
+      const playerName = resolvePlayerName(turnUid, room.turnColor);
+
+      const resolution = resolveLudoMove({
+        tokens: room.tokens,
+        captures: room.captures,
+        placements: room.placements,
+        seats: room.seats,
+        color: room.turnColor,
+        tokenId,
+        dice: room.diceValue,
+        consecutiveSixes: room.consecutiveSixes,
+        playerName,
+      });
+      if (!resolution) return false;
+
+      tx.update(roomRef, {
+        tokens: resolution.nextTokens,
+        captures: resolution.nextCaptures,
+        placements: resolution.nextPlacements,
+        roundState: resolution.nextRoundState,
+        turnColor: resolution.nextTurnColor,
+        awaitingMove: false,
+        consecutiveSixes: resolution.nextConsecutiveSixes,
+        turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
+        lastEvent: (isAuto
+          ? `Auto-move: ${resolution.eventText}`
+          : resolution.eventText
+        ).slice(0, 140),
+        updatedAt: serverTimestamp(),
+      });
+      return true;
+    });
+
+    return { committed };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomCode}`);
+  }
+}
+
+export async function commitRecoverStuckTurnTransaction(params: {
+  roomCode: string;
+  expectedTurnColor: PlayerColor;
+}): Promise<{ recovered: boolean }> {
+  const { roomCode, expectedTurnColor } = params;
+  const roomRef = doc(db, 'rooms', roomCode);
+  try {
+    const recovered = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return false;
+      const room = snap.data() as LudoRoomDoc;
+
+      if (
+        room.status !== 'open' ||
+        room.roundState !== 'active' ||
+        room.awaitingMove !== true ||
+        room.turnColor !== expectedTurnColor
+      ) {
+        return false;
+      }
+
+      const legal = getLegalTokenIds(
+        room.tokens,
+        room.turnColor,
+        room.diceValue,
+        room.captures[room.turnColor] ?? 0
+      );
+      if (legal.length > 0) {
+        return false;
+      }
+
+      const nextTurn = getNextActiveColor(
+        room.seats,
+        room.placements,
+        room.turnColor
+      );
+
+      tx.update(roomRef, {
+        turnColor: nextTurn,
+        awaitingMove: false,
+        consecutiveSixes: 0,
+        turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
+        lastEvent: `${COLOR_LABELS[room.turnColor]} had no legal moves — turn advanced`.slice(0, 140),
+        updatedAt: serverTimestamp(),
+      });
+      return true;
+    });
+
+    return { recovered };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomCode}`);
+  }
+}
+
+export async function commitEndGameTransaction(params: {
+  roomCode: string;
+  placements: PlayerColor[];
+  endedByName: string;
+}): Promise<void> {
+  const { roomCode, placements, endedByName } = params;
+  const roomRef = doc(db, 'rooms', roomCode);
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) return;
+      const room = snap.data() as LudoRoomDoc;
+      if (room.status !== 'open' || room.roundState !== 'active') return;
+
+      tx.update(roomRef, {
+        roundState: 'round_over',
+        placements,
+        awaitingMove: false,
+        consecutiveSixes: 0,
+        lastEvent: `${endedByName} ended the game`.slice(0, 140),
+        updatedAt: serverTimestamp(),
+      });
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomCode}`);
   }
@@ -489,7 +858,7 @@ export async function syncMemberProfileInRoom(
   try {
     await updateDoc(doc(db, 'rooms', roomCode, 'members', profile.uid), {
       displayName: sanitizeName(profile.displayName),
-      avatarData: profile.avatarData.slice(0, 45000),
+      avatarData: '',
     });
   } catch {
     // Non-critical if user already left

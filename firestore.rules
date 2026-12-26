@@ -200,7 +200,9 @@ service cloud.firestore {
               )
             )
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'memberUids', 'seats', 'turnColor', 'roundState', 'placements', 'lastEvent', 'updatedAt'
+              'memberUids', 'seats', 'turnColor', 'roundState', 'placements',
+              'awaitingMove', 'consecutiveSixes', 'turnDeadlineMs',
+              'lastEvent', 'updatedAt'
             ])
           )
           // Action 5: Host closes room (terminal lock)

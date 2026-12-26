@@ -165,7 +165,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <WifiOff className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
             )}
             <span>
-              {isOnline ? 'Online — multiplayer rooms synced' : 'Offline — Practice vs Bots ready'}
+              {isOnline ? 'Online — multiplayer rooms synced' : 'Offline — reconnect to sync rooms'}
             </span>
           </div>
 

@@ -7,6 +7,13 @@ let slashNoiseBuffer: AudioBuffer | null = null;
 
 function getCtx(): AudioContext | null {
   if (typeof window === 'undefined') return null;
+  if (audioCtx && audioCtx.state === 'closed') {
+    audioCtx = null;
+    masterBus = null;
+    tapNoiseBuffer = null;
+    slashNoiseBuffer = null;
+    fireworkNoiseBuffer = null;
+  }
   if (!audioCtx) {
     // Allow full media volume playback on supporting mobile browsers (e.g. iOS Safari)
     const nav = navigator as Navigator & { audioSession?: { type: string } };
@@ -319,25 +326,134 @@ export function playCoinHomeSound(enabled: boolean, finishedCount = 1) {
   sparkle.stop(sparkleStart + 0.68);
 }
 
+let fireworkNoiseBuffer: AudioBuffer | null = null;
+
+function getFireworkNoiseBuffer(ctx: AudioContext): AudioBuffer {
+  if (fireworkNoiseBuffer && fireworkNoiseBuffer.sampleRate === ctx.sampleRate) {
+    return fireworkNoiseBuffer;
+  }
+  const length = Math.max(1, Math.floor(ctx.sampleRate * 0.75));
+  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < length; i++) {
+    const t = i / length;
+    // Heavy initial explosion followed by crackling embers
+    const boom = Math.exp(-t * 6.5);
+    const crackle = t > 0.14 && Math.random() < 0.08 ? 0.85 : 0.25;
+    data[i] = (Math.random() * 2 - 1) * Math.max(boom, crackle * Math.exp(-t * 2.4));
+  }
+  fireworkNoiseBuffer = buffer;
+  return buffer;
+}
+
+/** Loud firework rocket launch whistle + sky boom + crackling sparkles. */
+export function playFireworkSound(enabled: boolean, withWhistle = true) {
+  if (!enabled) return;
+  const ctx = getCtx();
+  if (!ctx) return;
+  const out = getMasterBus(ctx);
+  const now = ctx.currentTime;
+  const boomOffset = withWhistle ? 0.24 : 0;
+
+  // 1. Optional rising rocket whistle ("wheeeeee...")
+  if (withWhistle) {
+    const wOsc = ctx.createOscillator();
+    const wGain = ctx.createGain();
+    wOsc.type = 'sine';
+    wOsc.frequency.setValueAtTime(520, now);
+    wOsc.frequency.exponentialRampToValueAtTime(2150, now + 0.23);
+    wGain.gain.setValueAtTime(0.001, now);
+    wGain.gain.linearRampToValueAtTime(0.16, now + 0.05);
+    wGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    wOsc.connect(wGain);
+    wGain.connect(out);
+    wOsc.start(now);
+    wOsc.stop(now + 0.25);
+  }
+
+  // 2. Deep firework sky BOOM
+  const boomOsc = ctx.createOscillator();
+  const boomGain = ctx.createGain();
+  boomOsc.type = 'sine';
+  boomOsc.frequency.setValueAtTime(165, now + boomOffset);
+  boomOsc.frequency.exponentialRampToValueAtTime(34, now + boomOffset + 0.42);
+  boomGain.gain.setValueAtTime(0.001, now + boomOffset);
+  boomGain.gain.linearRampToValueAtTime(0.92, now + boomOffset + 0.015);
+  boomGain.gain.exponentialRampToValueAtTime(0.001, now + boomOffset + 0.48);
+  boomOsc.connect(boomGain);
+  boomGain.connect(out);
+  boomOsc.start(now + boomOffset);
+  boomOsc.stop(now + boomOffset + 0.5);
+
+  // 3. Burst explosion & trailing sparkles
+  const noise = ctx.createBufferSource();
+  noise.buffer = getFireworkNoiseBuffer(ctx);
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.setValueAtTime(4200, now + boomOffset);
+  filter.frequency.exponentialRampToValueAtTime(900, now + boomOffset + 0.65);
+  const nGain = ctx.createGain();
+  nGain.gain.setValueAtTime(0.001, now + boomOffset);
+  nGain.gain.linearRampToValueAtTime(0.75, now + boomOffset + 0.015);
+  nGain.gain.exponentialRampToValueAtTime(0.001, now + boomOffset + 0.72);
+  noise.connect(filter);
+  filter.connect(nGain);
+  nGain.connect(out);
+  noise.start(now + boomOffset);
+
+  // 4. Crisp high firework crackle pops
+  [0.12, 0.21, 0.3, 0.39, 0.5].forEach((delay, idx) => {
+    const start = now + boomOffset + delay;
+    const popOsc = ctx.createOscillator();
+    const popGain = ctx.createGain();
+    popOsc.type = 'triangle';
+    popOsc.frequency.setValueAtTime(1850 + idx * 310, start);
+    popOsc.frequency.exponentialRampToValueAtTime(740, start + 0.035);
+    popGain.gain.setValueAtTime(0.001, start);
+    popGain.gain.linearRampToValueAtTime(0.22, start + 0.003);
+    popGain.gain.exponentialRampToValueAtTime(0.001, start + 0.042);
+    popOsc.connect(popGain);
+    popGain.connect(out);
+    popOsc.start(start);
+    popOsc.stop(start + 0.048);
+  });
+}
+
+// Grand Victory Fanfare + immediate firework burst
 export function playWinSound(enabled: boolean) {
   if (!enabled) return;
   const ctx = getCtx();
   if (!ctx) return;
   const out = getMasterBus(ctx);
   const now = ctx.currentTime;
-  [523.25, 659.25, 783.99, 1046.5].forEach((freq, idx) => {
+
+  // Triumphant rising victory fanfare notes + sustained C-major finale chord
+  const fanfare = [
+    { freq: 523.25, t: 0.0, dur: 0.18, peak: 0.45 },
+    { freq: 659.25, t: 0.11, dur: 0.18, peak: 0.45 },
+    { freq: 783.99, t: 0.22, dur: 0.22, peak: 0.48 },
+    { freq: 1046.5, t: 0.35, dur: 0.95, peak: 0.58 },
+    { freq: 783.99, t: 0.35, dur: 0.85, peak: 0.32 },
+    { freq: 659.25, t: 0.35, dur: 0.85, peak: 0.28 },
+    { freq: 1318.5, t: 0.52, dur: 1.0, peak: 0.36 },
+  ];
+
+  fanfare.forEach(({ freq, t, dur, peak }) => {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(freq, now + idx * 0.09);
-    gain.gain.setValueAtTime(0.001, now + idx * 0.09);
-    gain.gain.linearRampToValueAtTime(0.38, now + idx * 0.09 + 0.01);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.09 + 0.34);
+    osc.frequency.setValueAtTime(freq, now + t);
+    gain.gain.setValueAtTime(0.001, now + t);
+    gain.gain.linearRampToValueAtTime(peak, now + t + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + t + dur);
     osc.connect(gain);
     gain.connect(out);
-    osc.start(now + idx * 0.09);
-    osc.stop(now + idx * 0.09 + 0.36);
+    osc.start(now + t);
+    osc.stop(now + t + dur + 0.02);
   });
+
+  // Trigger big celebratory firework boom without whistle right on victory
+  playFireworkSound(enabled, false);
 }
 
 export function playReactionSound(enabled: boolean) {

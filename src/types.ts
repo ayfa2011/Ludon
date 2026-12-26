@@ -39,4 +39,5 @@ export interface LudoRoomDoc {
   consecutiveSixes: number;
   turnDeadlineMs: number;
   lastEvent: string;
+  updatedAt?: { toMillis?: () => number } | null;
 }
