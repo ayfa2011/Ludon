@@ -910,7 +910,7 @@ function LudoLinkShell() {
       {/* Mobile Fixed Bottom Tab Bar (60px) */}
       <nav
         aria-label="Mobile navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe select-none"
       >
         <div className="grid grid-cols-2 items-center h-[60px]">
           {navItems.map((item) => {
@@ -921,13 +921,13 @@ function LudoLinkShell() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`min-h-[44px] h-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                className={`min-h-[44px] h-full flex flex-col items-center justify-center gap-0.5 transition-all active:scale-95 ${
                   active
                     ? 'text-emerald-700 dark:text-emerald-400'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
-                <Icon className={`w-[22px] h-[22px] ${active ? 'stroke-[2.25]' : ''}`} />
+                <Icon className={`w-[22px] h-[22px] transition-transform duration-150 ${active ? 'stroke-[2.25] scale-105' : ''}`} />
                 <span className="text-[11px] font-medium tracking-tight whitespace-nowrap">
                   {item.label}
                 </span>

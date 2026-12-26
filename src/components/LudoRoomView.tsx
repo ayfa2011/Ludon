@@ -68,7 +68,9 @@ import {
   playDiceSound,
   playMoveSound,
   playReactionSound,
+  playTurnStartSound,
   playWinSound,
+  triggerHaptic,
   unlockAudio,
 } from '../utils/soundFx';
 import { TurnDiceHud } from './TurnDiceHud';
@@ -123,7 +125,7 @@ function saveQuickEmojis(list: string[]) {
 
 const PLACEMENT_LABELS = ['1st Place', '2nd Place', '3rd Place', '4th Place'];
 
-const STEP_HOP_MS = 165;
+const STEP_HOP_MS = 135;
 
 function cloneTokens(
   tokens: Record<PlayerColor, number[]>
@@ -466,6 +468,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                         setSwordSlash(capturedHit);
                       }
                       playCaptureSound(soundEnabledRef.current);
+                      triggerHaptic([24, 30, 42]);
                     } else if (moved!.to === 56 && moved!.from !== 56 && !reachedRoundOver) {
                       const finishedCount = (finalTokens[moved!.color] ?? []).filter(
                         (p) => p === 56
@@ -488,11 +491,13 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                         color: moved!.color,
                       });
                       playCoinHomeSound(soundEnabledRef.current, finishedCount);
+                      triggerHaptic([20, 35, 25, 35, 45]);
                     }
                     if (reachedRoundOver) {
                       playWinSound(soundEnabledRef.current);
+                      triggerHaptic([25, 40, 25, 40, 60]);
                     }
-                  }, hadCapture ? 130 : 80);
+                  }, hadCapture ? 110 : 65);
                 }
               };
 
@@ -657,6 +662,30 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     myColor !== null &&
     room.turnColor === myColor;
 
+  const canRollNow = Boolean(
+    isMyTurn && !room?.awaitingMove && !isAnimatingMove && !isRollingAnim
+  );
+  const turnChimeInitRef = useRef<boolean>(false);
+  const prevCanRollNowRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (!room || room.roundState !== 'active') {
+      turnChimeInitRef.current = false;
+      prevCanRollNowRef.current = false;
+      return;
+    }
+    if (!turnChimeInitRef.current) {
+      turnChimeInitRef.current = true;
+      prevCanRollNowRef.current = canRollNow;
+      return;
+    }
+    if (canRollNow && !prevCanRollNowRef.current) {
+      playTurnStartSound(soundEnabledRef.current);
+      triggerHaptic([12, 30, 14]);
+    }
+    prevCanRollNowRef.current = canRollNow;
+  }, [room, canRollNow]);
+
   const activeSeatColors = useMemo(() => {
     if (!room) return [];
     return PLAYER_ORDER.filter((c) => Boolean(room.seats[c]));
@@ -702,6 +731,10 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       if (!room || room.roundState !== 'active' || !room.awaitingMove) return;
       if (!isAuto && (!isMyTurn || isAnimatingMove)) return;
       if (turnWriteInFlightRef.current) return;
+
+      if (!isAuto) {
+        triggerHaptic(10);
+      }
 
       turnWriteInFlightRef.current = true;
       setIsTurnSubmitting(true);
@@ -770,6 +803,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
 
       if (!isAuto) {
         lastLocalRollAtRef.current = Date.now();
+        triggerHaptic(14);
         playDiceSound(soundEnabledRef.current);
         startDiceRollAnim(660);
       }
@@ -1033,6 +1067,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
 
   const handleSendReaction = async (text: string) => {
     if (!room || !text.trim()) return;
+    triggerHaptic(10);
     try {
       await sendRoomReaction(
         room.roomCode,
@@ -1434,19 +1469,19 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                     top: `${tk.topPct}%`,
                     left: `${tk.leftPct}%`,
                   }}
-                  className={`absolute -translate-x-1/2 rounded-full border-2 border-white shadow-md transition-[top,left,transform] duration-150 ease-out flex items-center justify-center ${
+                  className={`absolute -translate-x-1/2 rounded-full border-2 border-white shadow-[inset_0_2px_3px_rgba(255,255,255,0.45),0_2px_4px_rgba(15,23,42,0.35)] transition-[top,left,transform] duration-125 ease-out flex items-center justify-center ${
                     theme.bg
                   } ${tk.compact ? 'w-[4.5%] h-[4.5%]' : 'w-[5.6%] h-[5.6%]'} ${
                     isHopping
                       ? 'z-40 scale-125 -translate-y-[72%] shadow-xl ring-2 ring-white'
                       : isMovable
-                      ? 'z-30 -translate-y-1/2 scale-125 ring-4 ring-slate-900/85 dark:ring-white shadow-lg cursor-pointer'
+                      ? "z-30 -translate-y-1/2 animate-ludo-token-ready ring-4 ring-slate-900/85 dark:ring-white shadow-lg cursor-pointer active:scale-95 before:content-[''] before:absolute before:-inset-2.5 before:rounded-full"
                       : tk.color === currentTurnColor
                       ? 'z-20 -translate-y-1/2'
                       : 'z-10 -translate-y-1/2'
                   }`}
                 >
-                  <span className="w-[42%] h-[42%] rounded-full bg-white/90" />
+                  <span className="w-[44%] h-[44%] rounded-full bg-white/95 shadow-xs" />
                 </button>
               );
             })}
@@ -1913,7 +1948,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-sm p-4"
         >
-          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border-2 border-amber-300/80 dark:border-amber-500/40 p-6 space-y-5 shadow-2xl">
+          <div className="animate-ludo-modal-in w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border-2 border-amber-300/80 dark:border-amber-500/40 p-6 space-y-5 shadow-2xl">
             <div className="text-center space-y-2.5 pt-2">
               <div className="relative w-28 h-28 sm:w-32 sm:h-32 mx-auto">
                 <div className="absolute -inset-1.5 rounded-full bg-gradient-to-tr from-amber-400 via-yellow-300 to-rose-400 opacity-85 blur-[3px]" />
@@ -2026,7 +2061,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           onClick={() => !busy && setShowLeaveConfirm(false)}
         >
           <div
-            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl"
+            className="animate-ludo-modal-in w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start gap-3">
@@ -2079,7 +2114,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           onClick={() => !busy && setShowEndGameConfirm(false)}
         >
           <div
-            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl"
+            className="animate-ludo-modal-in w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start gap-3">
@@ -2126,7 +2161,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           onClick={() => !profileBusy && setShowProfileModal(false)}
         >
           <form
-            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl"
+            className="animate-ludo-modal-in w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
             onSubmit={async (e) => {
               e.preventDefault();

@@ -208,7 +208,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
     !isTurnSubmitting;
 
   return (
-    <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2">
+    <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2 select-none touch-manipulation">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <div className="relative shrink-0">
@@ -248,7 +248,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
             type="button"
             onClick={onToggleSound}
             aria-label="Toggle sound"
-            className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
+            className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 active:scale-90 transition-all cursor-pointer"
           >
             {soundEnabled ? (
               <Volume2 className="w-3.5 h-3.5" />
@@ -292,7 +292,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
                   transformOrigin: 'center',
                   transform: 'rotate(-90deg)',
                 }}
-                className="transition-[stroke-dashoffset,stroke] duration-500 ease-linear"
+                className="transition-[stroke-dashoffset,stroke] duration-300 ease-linear"
               />
             </svg>
 
@@ -306,9 +306,9 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
                   ? 'Tap dice to roll'
                   : `Rolled ${room.diceValue}`
               }
-              className={`relative w-10 h-10 rounded-[9px] bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 flex items-center justify-center shadow-xs transition-transform duration-150 ${
+              className={`relative w-10 h-10 rounded-[9px] bg-gradient-to-b from-white to-slate-100 dark:from-slate-700 dark:to-slate-800 border border-slate-200/90 dark:border-slate-600/80 flex items-center justify-center shadow-[inset_0_-2px_0_rgba(15,23,42,0.12),0_1px_2px_rgba(15,23,42,0.08)] transition-transform duration-150 ${
                 canTapDice
-                  ? 'cursor-pointer hover:scale-105 active:scale-95'
+                  ? 'cursor-pointer animate-ludo-dice-ready hover:scale-105 active:scale-90 active:translate-y-[1px]'
                   : 'cursor-default'
               } ${isRollingAnim ? 'animate-ludo-dice-roll shadow-md' : ''}`}
             >
@@ -318,7 +318,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
                     key={idx}
                     cx={cx}
                     cy={cy}
-                    r="10"
+                    r="10.5"
                     fill={currentTurnTheme.hex}
                   />
                 ))}

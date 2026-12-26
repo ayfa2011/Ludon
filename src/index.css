@@ -8,9 +8,18 @@
     --font-mono: "JetBrains Mono", ui-monospace, monospace;
   }
 
+  html, body {
+    overscroll-behavior-y: contain;
+  }
+
   html {
     font-family: var(--font-body);
     -webkit-tap-highlight-color: transparent;
+  }
+
+  button, a, [role="button"] {
+    touch-action: manipulation;
+    -webkit-touch-callout: none;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -242,6 +251,47 @@
 
 .animate-ludo-home-ring {
   animation: ludo-home-ring 1.0s ease-out forwards;
+}
+
+@keyframes ludo-dice-ready {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+
+.animate-ludo-dice-ready {
+  animation: ludo-dice-ready 1.4s ease-in-out infinite;
+}
+
+@keyframes ludo-token-ready {
+  0%, 100% {
+    transform: translateY(-50%) scale(1.22);
+  }
+  50% {
+    transform: translateY(-50%) scale(1.3);
+  }
+}
+
+.animate-ludo-token-ready {
+  animation: ludo-token-ready 1.05s ease-in-out infinite;
+}
+
+@keyframes ludo-modal-in {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-ludo-modal-in {
+  animation: ludo-modal-in 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {

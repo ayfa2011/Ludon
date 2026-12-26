@@ -93,6 +93,44 @@ export function unlockAudio() {
   if (ctx) getMasterBus(ctx);
 }
 
+/** Subtle native-app haptic vibration on supporting mobile devices. */
+export function triggerHaptic(pattern: number | number[] = 12) {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return;
+  if (typeof navigator.vibrate !== 'function') return;
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+  try {
+    navigator.vibrate(pattern);
+  } catch {
+    // Ignore blocked vibration calls before user gesture
+  }
+}
+
+/** Crisp, gentle two-note chime when the player's turn arrives. */
+export function playTurnStartSound(enabled: boolean) {
+  if (!enabled) return;
+  const ctx = getCtx();
+  if (!ctx) return;
+  const out = getMasterBus(ctx);
+  const now = ctx.currentTime;
+
+  [
+    { freq: 660, delay: 0, peak: 0.2 },
+    { freq: 880, delay: 0.065, peak: 0.24 },
+  ].forEach(({ freq, delay, peak }) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, now + delay);
+    gain.gain.setValueAtTime(0.001, now + delay);
+    gain.gain.linearRampToValueAtTime(peak, now + delay + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.11);
+    osc.connect(gain);
+    gain.connect(out);
+    osc.start(now + delay);
+    osc.stop(now + delay + 0.12);
+  });
+}
+
 // Loud, native-app-style dice rattle + final landing clack (~600ms)
 export function playDiceSound(enabled: boolean) {
   if (!enabled) return;
