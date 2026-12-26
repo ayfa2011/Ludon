@@ -17,6 +17,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
   const [avatar, setAvatar] = useState(profile.avatarData);
   const [saving, setSaving] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
+  const [lastFailedSave, setLastFailedSave] = useState<UserProfile | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -30,22 +31,29 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     setPhotoError(null);
+    setLastFailedSave(null);
+    let pendingProfile: UserProfile | null = null;
     try {
       const compressed = await compressAvatarFile(file);
       setAvatar(compressed);
       if (!editing) {
-        setSaving(true);
-        await onSaveProfile({
+        pendingProfile = {
           ...profile,
           displayName: name.trim() || profile.displayName,
           avatarData: compressed,
-        });
-        setSaving(false);
+        };
+        setSaving(true);
+        await onSaveProfile(pendingProfile);
+        setLastFailedSave(null);
       }
     } catch (err) {
+      if (pendingProfile) {
+        setLastFailedSave(pendingProfile);
+      }
       setPhotoError(
-        err instanceof Error ? err.message : 'Unable to process photo.'
+        err instanceof Error ? err.message : 'Unable to save photo.'
       );
+    } finally {
       setSaving(false);
     }
   };
@@ -54,14 +62,39 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
     e.preventDefault();
     const clean = name.trim();
     if (!clean) return;
+    const nextProfile: UserProfile = {
+      ...profile,
+      displayName: clean.slice(0, 40),
+      avatarData: avatar,
+    };
     setSaving(true);
+    setPhotoError(null);
+    setLastFailedSave(null);
     try {
-      await onSaveProfile({
-        ...profile,
-        displayName: clean.slice(0, 40),
-        avatarData: avatar,
-      });
+      await onSaveProfile(nextProfile);
       setEditing(false);
+    } catch (err) {
+      setLastFailedSave(nextProfile);
+      setPhotoError(
+        err instanceof Error ? err.message : 'Unable to save profile.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRetrySave = async () => {
+    if (!lastFailedSave || saving) return;
+    setSaving(true);
+    setPhotoError(null);
+    try {
+      await onSaveProfile(lastFailedSave);
+      setLastFailedSave(null);
+      setEditing(false);
+    } catch (err) {
+      setPhotoError(
+        err instanceof Error ? err.message : 'Unable to save profile.'
+      );
     } finally {
       setSaving(false);
     }
@@ -128,7 +161,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
                 className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Check className="w-4 h-4" />
-                <span>{saving ? 'Saving...' : 'Save'}</span>
+                <span>{saving ? 'Saving...' : photoError ? 'Retry' : 'Save'}</span>
               </button>
             </form>
           )}
@@ -148,6 +181,8 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
               type="button"
               onClick={() => {
                 setName(profile.displayName);
+                setPhotoError(null);
+                setLastFailedSave(null);
                 setEditing(true);
               }}
               className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap"
@@ -160,9 +195,20 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
       </div>
 
       {photoError && (
-        <p className="mt-2 text-xs text-rose-600 dark:text-rose-400">
-          {photoError}
-        </p>
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <p className="text-xs text-rose-600 dark:text-rose-400">
+            {photoError}
+          </p>
+          {lastFailedSave && !saving && (
+            <button
+              type="button"
+              onClick={handleRetrySave}
+              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
       )}
     </section>
   );

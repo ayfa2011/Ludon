@@ -15,11 +15,11 @@ function getCtx(): AudioContext | null {
     fireworkNoiseBuffer = null;
   }
   if (!audioCtx) {
-    // Allow full media volume playback on supporting mobile browsers (e.g. iOS Safari)
+    // Respect phone silent switch and mix cleanly with background music (e.g. iOS Safari)
     const nav = navigator as Navigator & { audioSession?: { type: string } };
     if (nav.audioSession) {
       try {
-        nav.audioSession.type = 'playback';
+        nav.audioSession.type = 'ambient';
       } catch {
         // Ignore unsupported audioSession overrides
       }

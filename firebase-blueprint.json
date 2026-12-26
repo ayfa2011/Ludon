@@ -102,6 +102,11 @@
         "updatedAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore TTL expiration timestamp for automatic cleanup of old rooms."
         }
       },
       "required": [
@@ -180,9 +185,35 @@
         "createdAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore TTL expiration timestamp for automatic cleanup of old reactions."
         }
       },
       "required": ["uid", "senderName", "kind", "text", "createdAt"]
+    },
+    "RoomPresence": {
+      "title": "RoomPresence",
+      "description": "Lightweight heartbeat presence record used to detect offline hosts and transfer host role.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "online", "lastSeenAt"]
     }
   },
   "firestore": {
@@ -201,6 +232,10 @@
     "/rooms/{roomCode}/reactions/{reactionId}": {
       "schema": { "$ref": "#/entities/RoomReaction" },
       "description": "Quick emoji reactions and chat messages inside a Ludo room."
+    },
+    "/rooms/{roomCode}/presence/{memberUid}": {
+      "schema": { "$ref": "#/entities/RoomPresence" },
+      "description": "Lightweight heartbeat presence status for each player in a Ludo room."
     }
   }
 }

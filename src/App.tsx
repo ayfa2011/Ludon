@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Camera,
@@ -14,11 +14,14 @@ import { onAuthStateChanged, User } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { LudoRoomView } from './components/LudoRoomView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ProfileCard } from './components/ProfileCard';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsView } from './components/SettingsView';
+
+const LudoRoomView = React.lazy(() =>
+  import('./components/LudoRoomView').then((m) => ({ default: m.LudoRoomView }))
+);
 import { auth, db, signInAsGuest, signInWithGoogle, signOutUser } from './firebase';
 import {
   compressAvatarFile,
@@ -27,6 +30,7 @@ import {
   getActiveRoomCode,
   getSavedProfileCache,
   joinLudoRoom,
+  leaveExistingRoomBeforeSwitch,
   saveUserProfile,
   setActiveRoomCode,
   syncMemberProfileInRoom,
@@ -92,16 +96,110 @@ function LudoLinkShell() {
   const [showJoinForm, setShowJoinForm] = useState(false);
   const [lobbyError, setLobbyError] = useState<string | null>(null);
   const [lobbyBusy, setLobbyBusy] = useState<'create' | 'join' | null>(null);
+  const [lastLobbyAction, setLastLobbyAction] = useState<'create' | 'join' | null>(null);
 
   const joinInputRef = useRef<HTMLInputElement | null>(null);
   const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const autoAttemptedRef = useRef(false);
   const guestBootAttemptedRef = useRef(false);
   const pendingInviteRef = useRef<string | null>(pendingInvite);
+  const hasConfirmedProfileRef = useRef(false);
+  const roomBackHandlerRef = useRef<(() => 'stay' | 'exit') | null>(null);
+  const guardPushedRef = useRef(false);
+  const ignoreNextPopRef = useRef(false);
+  const activeTabRef = useRef<AppTab>(activeTab);
+  const activeRoomCodeRef = useRef<string | null>(activeRoomCode);
+  const showJoinFormRef = useRef(showJoinForm);
+  const joinCodeInputRef = useRef(joinCodeInput);
 
   useEffect(() => {
     pendingInviteRef.current = pendingInvite;
   }, [pendingInvite]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+    activeRoomCodeRef.current = activeRoomCode;
+    showJoinFormRef.current = showJoinForm;
+    joinCodeInputRef.current = joinCodeInput;
+  }, [activeTab, activeRoomCode, showJoinForm, joinCodeInput]);
+
+  const registerRoomBackHandler = useCallback(
+    (handler: (() => 'stay' | 'exit') | null) => {
+      roomBackHandlerRef.current = handler;
+    },
+    []
+  );
+
+  // Android / browser Back button handling via History API guard
+  const hasBackableState =
+    activeTab === 'settings' ||
+    activeRoomCode !== null ||
+    showJoinForm ||
+    joinCodeInput.length > 0;
+
+  useEffect(() => {
+    try {
+      if (hasBackableState && !guardPushedRef.current) {
+        window.history.pushState({ ludoBack: 'guard' }, '', window.location.href);
+        guardPushedRef.current = true;
+      } else if (!hasBackableState && guardPushedRef.current) {
+        ignoreNextPopRef.current = true;
+        guardPushedRef.current = false;
+        window.history.back();
+      }
+    } catch {
+      // Ignore history API restrictions
+    }
+  }, [hasBackableState]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (ignoreNextPopRef.current) {
+        ignoreNextPopRef.current = false;
+        return;
+      }
+      guardPushedRef.current = false;
+
+      if (activeTabRef.current === 'settings') {
+        setActiveTab('online');
+        if (activeRoomCodeRef.current) {
+          try {
+            window.history.pushState({ ludoBack: 'guard' }, '', window.location.href);
+            guardPushedRef.current = true;
+          } catch {
+            // Ignore history API restrictions
+          }
+        }
+        return;
+      }
+
+      if (activeRoomCodeRef.current) {
+        const result = roomBackHandlerRef.current
+          ? roomBackHandlerRef.current()
+          : 'exit';
+        if (result === 'stay') {
+          try {
+            window.history.pushState({ ludoBack: 'guard' }, '', window.location.href);
+            guardPushedRef.current = true;
+          } catch {
+            // Ignore history API restrictions
+          }
+        } else {
+          setRoomCodeState(null);
+          setRejoinCandidate(getActiveRoomCode());
+        }
+        return;
+      }
+
+      if (showJoinFormRef.current || joinCodeInputRef.current.length > 0) {
+        setShowJoinForm(false);
+        setJoinCodeInput('');
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const formatJoinError = (err: unknown, fallback: string): string => {
     if (!(err instanceof Error) || !err.message) return fallback;
@@ -183,45 +281,72 @@ function LudoLinkShell() {
       setGuestAuthNeedsConsole(false);
 
       const cached = getSavedProfileCache(user.uid);
-      let resolvedProfile: UserProfile | null = cached;
-
-      try {
-        const remote = await fetchUserProfile(user.uid);
-        if (remote) {
-          resolvedProfile = remote;
-        }
-      } catch {
-        // Offline or network hiccup; use local cache if available
-      }
-
-      if (resolvedProfile) {
-        setProfile(resolvedProfile);
+      if (cached) {
+        hasConfirmedProfileRef.current = true;
+        setProfile(cached);
         setNeedsInviteProfileSetup(false);
         setAuthLoading(false);
-      } else {
-        const defaultName = (
-          user.displayName ||
-          user.email?.split('@')[0] ||
-          'Player'
-        ).slice(0, 40);
-        const starter: UserProfile = {
-          uid: user.uid,
-          displayName: defaultName,
-          avatarData: '',
-        };
-        setProfile(starter);
+        // Refresh from server in background without blocking startup
+        fetchUserProfile(user.uid)
+          .then((remote) => {
+            if (remote) {
+              hasConfirmedProfileRef.current = true;
+              setProfile(remote);
+            }
+          })
+          .catch(() => {
+            // Keep cached profile on transient offline/timeout
+          });
+        return;
+      }
+
+      // No local cache: fetch from server before deciding whether to create a new profile
+      let remote: UserProfile | null = null;
+      let confirmedMissing = false;
+      try {
+        remote = await fetchUserProfile(user.uid);
+        confirmedMissing = remote === null;
+      } catch {
+        // Network hiccup or timeout — NEVER overwrite an unknown server profile!
+        confirmedMissing = false;
+      }
+
+      if (remote) {
+        hasConfirmedProfileRef.current = true;
+        setProfile(remote);
+        setNeedsInviteProfileSetup(false);
+        setAuthLoading(false);
+        return;
+      }
+
+      const defaultName = (
+        user.displayName ||
+        user.email?.split('@')[0] ||
+        'Player'
+      ).slice(0, 40);
+      const starter: UserProfile = {
+        uid: user.uid,
+        displayName: defaultName,
+        avatarData: '',
+      };
+      setProfile(starter);
+
+      if (confirmedMissing) {
+        hasConfirmedProfileRef.current = true;
         if (pendingInviteRef.current) {
-          // Brand-new link recipient: ask only for quick Name + Photo (no Google login!) and save to Firebase
+          // Brand-new link recipient: ask only for quick Name + Photo and save to Firebase
           setNeedsInviteProfileSetup(true);
         } else {
-          try {
-            await saveUserProfile(starter);
-          } catch {
-            // Non-blocking initial write
-          }
+          // Non-blocking background creation so startup spinner never hangs
+          void saveUserProfile(starter).catch(() => {
+            // Will retry cleanly when user edits profile or creates/joins a room
+          });
         }
-        setAuthLoading(false);
+      } else {
+        // Fetch failed on a device without cache; show UI without overwriting server data
+        hasConfirmedProfileRef.current = false;
       }
+      setAuthLoading(false);
     });
     return () => unsub();
   }, [tryGuestBoot]);
@@ -250,7 +375,7 @@ function LudoLinkShell() {
           try {
             const url = new URL(window.location.href);
             url.searchParams.delete('room');
-            window.history.replaceState({}, '', url.toString());
+            window.history.replaceState(window.history.state, '', url.toString());
           } catch {
             // Ignore history API issues
           }
@@ -296,6 +421,10 @@ function LudoLinkShell() {
     autoAttemptedRef.current = true;
     try {
       await saveUserProfile(nextProfile);
+      if (rejoinCandidate && rejoinCandidate !== targetRoom.trim().toUpperCase()) {
+        await leaveExistingRoomBeforeSwitch(rejoinCandidate, nextProfile);
+        setRejoinCandidate(null);
+      }
       const joined = await joinLudoRoom(targetRoom, nextProfile);
       setProfile(nextProfile);
       setNeedsInviteProfileSetup(false);
@@ -306,7 +435,7 @@ function LudoLinkShell() {
       try {
         const url = new URL(window.location.href);
         url.searchParams.delete('room');
-        window.history.replaceState({}, '', url.toString());
+        window.history.replaceState(window.history.state, '', url.toString());
       } catch {
         // Ignore history issues
       }
@@ -359,6 +488,7 @@ function LudoLinkShell() {
   const handleSaveProfile = useCallback(
     async (next: UserProfile) => {
       await saveUserProfile(next);
+      hasConfirmedProfileRef.current = true;
       setProfile(next);
       if (activeRoomCode) {
         await syncMemberProfileInRoom(activeRoomCode, next);
@@ -371,15 +501,52 @@ function LudoLinkShell() {
     if (!profile || lobbyBusy) return;
     setLobbyBusy('create');
     setLobbyError(null);
+    setLastLobbyAction(null);
     try {
-      await saveUserProfile(profile);
+      if (hasConfirmedProfileRef.current) {
+        await saveUserProfile(profile);
+      }
+      if (rejoinCandidate) {
+        await leaveExistingRoomBeforeSwitch(rejoinCandidate, profile);
+        setRejoinCandidate(null);
+      }
       const code = await createLudoRoom(profile);
       setRoomCodeState(code);
       setRejoinCandidate(code);
       setActiveTab('online');
     } catch (err) {
+      setLastLobbyAction('create');
       setLobbyError(
-        err instanceof Error ? err.message : 'Could not create Ludo room.'
+        formatJoinError(err, 'Could not create Ludo room.')
+      );
+    } finally {
+      setLobbyBusy(null);
+    }
+  };
+
+  const runJoinLudo = async () => {
+    if (!profile || lobbyBusy) return;
+    setLobbyBusy('join');
+    setLobbyError(null);
+    setLastLobbyAction(null);
+    try {
+      if (hasConfirmedProfileRef.current) {
+        await saveUserProfile(profile);
+      }
+      const normalizedTarget = joinCodeInput.trim().toUpperCase();
+      if (rejoinCandidate && rejoinCandidate !== normalizedTarget) {
+        await leaveExistingRoomBeforeSwitch(rejoinCandidate, profile);
+        setRejoinCandidate(null);
+      }
+      const code = await joinLudoRoom(joinCodeInput, profile);
+      setRoomCodeState(code);
+      setRejoinCandidate(code);
+      setJoinCodeInput('');
+      setActiveTab('online');
+    } catch (err) {
+      setLastLobbyAction('join');
+      setLobbyError(
+        formatJoinError(err, 'Could not join that room ID.')
       );
     } finally {
       setLobbyBusy(null);
@@ -388,23 +555,7 @@ function LudoLinkShell() {
 
   const handleJoinLudo = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!profile || lobbyBusy) return;
-    setLobbyBusy('join');
-    setLobbyError(null);
-    try {
-      await saveUserProfile(profile);
-      const code = await joinLudoRoom(joinCodeInput, profile);
-      setRoomCodeState(code);
-      setRejoinCandidate(code);
-      setJoinCodeInput('');
-      setActiveTab('online');
-    } catch (err) {
-      setLobbyError(
-        err instanceof Error ? err.message : 'Could not join that room ID.'
-      );
-    } finally {
-      setLobbyBusy(null);
-    }
+    await runJoinLudo();
   };
 
   const navItems: {
@@ -719,6 +870,8 @@ function LudoLinkShell() {
                       <span>
                         {lobbyBusy === 'join'
                           ? `Joining ${pendingInvite}...`
+                          : lobbyError
+                          ? `Retry Join ${pendingInvite}`
                           : `Join Room ${pendingInvite}`}
                       </span>
                       <ArrowRight className="w-4 h-4" />
@@ -736,19 +889,7 @@ function LudoLinkShell() {
                     </button>
                   </form>
                 </div>
-              ) : activeRoomCode ? (
-                <LudoRoomView
-                  roomCode={activeRoomCode}
-                  currentUser={profile}
-                  soundEnabled={soundEnabled}
-                  onToggleSound={() => setSoundEnabled((prev) => !prev)}
-                  onUpdateProfile={handleSaveProfile}
-                  onExitRoom={() => {
-                    setRoomCodeState(null);
-                    setRejoinCandidate(getActiveRoomCode());
-                  }}
-                />
-              ) : (
+              ) : activeRoomCode ? null : (
                 <div className="space-y-6">
                   {/* Saved Player Profile (Name + Photo Upload/Change — Saved in Firebase) */}
                   <ProfileCard
@@ -760,7 +901,7 @@ function LudoLinkShell() {
                   {rejoinCandidate && (
                     <section className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-4 flex flex-wrap items-center justify-between gap-3">
                       <div className="text-sm text-slate-900 dark:text-white">
-                        You have an active Ludo match in room{' '}
+                        You are still in room{' '}
                         <span className="font-mono-tabular font-bold">
                           {rejoinCandidate}
                         </span>
@@ -778,8 +919,25 @@ function LudoLinkShell() {
                   )}
 
                   {lobbyError && (
-                    <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-300">
-                      {lobbyError}
+                    <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 px-4 py-3 flex items-center justify-between gap-3">
+                      <span className="text-xs font-medium text-rose-700 dark:text-rose-300">
+                        {lobbyError}
+                      </span>
+                      {lobbyBusy === null && lastLobbyAction && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (lastLobbyAction === 'create') {
+                              void handleCreateLudo();
+                            } else {
+                              void runJoinLudo();
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Retry
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -890,6 +1048,42 @@ function LudoLinkShell() {
               )}
             </>
           )}
+
+          {!authLoading &&
+            authUser &&
+            profile &&
+            !needsInviteProfileSetup &&
+            activeRoomCode && (
+              <div className={activeTab === 'online' ? '' : 'hidden'}>
+                <Suspense
+                  fallback={
+                    <div className="max-w-md mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center space-y-3">
+                      <div className="w-8 h-8 mx-auto rounded-full border-2 border-emerald-600 border-t-transparent animate-spin" />
+                      <p className="text-sm text-slate-600 dark:text-slate-300">
+                        Loading room{' '}
+                        <span className="font-mono-tabular font-bold">
+                          {activeRoomCode}
+                        </span>
+                        ...
+                      </p>
+                    </div>
+                  }
+                >
+                  <LudoRoomView
+                    roomCode={activeRoomCode}
+                    currentUser={profile}
+                    soundEnabled={soundEnabled}
+                    onToggleSound={() => setSoundEnabled((prev) => !prev)}
+                    onUpdateProfile={handleSaveProfile}
+                    onExitRoom={() => {
+                      setRoomCodeState(null);
+                      setRejoinCandidate(getActiveRoomCode());
+                    }}
+                    onRegisterBackHandler={registerRoomBackHandler}
+                  />
+                </Suspense>
+              </div>
+            )}
 
           {activeTab === 'settings' && (
             <SettingsView

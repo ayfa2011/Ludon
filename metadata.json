@@ -1,6 +1,6 @@
 {
   "name": "Dinachari",
-  "description": "Installable native web app for daily focus sessions, habit tracking, and offline notes in English and Kannada.",
+  "description": "Installable multiplayer Ludo web app with 6-character room codes, WhatsApp invites, live rooms, and Home Gate rules.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

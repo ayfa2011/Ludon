@@ -14,12 +14,19 @@ export interface RoomMember {
   avatarData: string;
 }
 
+export interface RoomPresence {
+  uid: string;
+  online: boolean;
+  lastSeenAt?: { toMillis?: () => number } | null;
+}
+
 export interface RoomReaction {
   id: string;
   uid: string;
   senderName: string;
   kind: 'emoji' | 'chat';
   text: string;
+  expiresAt?: { toMillis?: () => number } | null;
 }
 
 export interface LudoRoomDoc {
@@ -40,4 +47,5 @@ export interface LudoRoomDoc {
   turnDeadlineMs: number;
   lastEvent: string;
   updatedAt?: { toMillis?: () => number } | null;
+  expiresAt?: { toMillis?: () => number } | null;
 }

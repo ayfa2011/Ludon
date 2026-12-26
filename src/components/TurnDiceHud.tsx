@@ -46,6 +46,8 @@ interface TurnDiceHudProps {
   room: LudoRoomDoc;
   currentTurnColor: PlayerColor;
   currentTurnName: string;
+  currentTurnAvatar?: string;
+  displayDiceValue?: number;
   isMyTurn: boolean;
   isHost: boolean;
   myColor: PlayerColor | null;
@@ -61,12 +63,15 @@ interface TurnDiceHudProps {
   onAutoRoll: () => void;
   onAutoMove: () => void;
   onRecoverStuckTurn: () => void;
+  onRetryAction?: () => void;
 }
 
 export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
   room,
   currentTurnColor,
   currentTurnName,
+  currentTurnAvatar,
+  displayDiceValue,
   isMyTurn,
   isHost,
   myColor,
@@ -82,6 +87,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
   onAutoRoll,
   onAutoMove,
   onRecoverStuckTurn,
+  onRetryAction,
 }) => {
   const [secondsLeft, setSecondsLeft] = useState<number>(25);
   const [showSyncingLabel, setShowSyncingLabel] = useState<boolean>(false);
@@ -189,7 +195,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
     };
 
     tick();
-    const interval = window.setInterval(tick, 300);
+    const interval = window.setInterval(tick, 1000);
     return () => window.clearInterval(interval);
   }, [
     room.roundState,
@@ -211,6 +217,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
     onRecoverStuckTurn,
   ]);
 
+  const shownDiceValue = displayDiceValue ?? room.diceValue;
   const currentTurnTheme = COLOR_THEMES[currentTurnColor];
   const timerPct = Math.min(100, Math.max(0, (secondsLeft / 25) * 100));
   const canTapDice =
@@ -225,11 +232,19 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <div className="relative shrink-0">
-            <div
-              className={`w-9 h-9 rounded-full ${currentTurnTheme.bg} text-white text-xs font-bold flex items-center justify-center border-2 border-white dark:border-slate-800 shadow-xs`}
-            >
-              {(currentTurnName[0] || 'P').toUpperCase()}
-            </div>
+            {currentTurnAvatar ? (
+              <img
+                src={currentTurnAvatar}
+                alt={currentTurnName}
+                className="w-9 h-9 rounded-full object-cover border-2 border-white dark:border-slate-800 shadow-xs"
+              />
+            ) : (
+              <div
+                className={`w-9 h-9 rounded-full ${currentTurnTheme.bg} text-white text-xs font-bold flex items-center justify-center border-2 border-white dark:border-slate-800 shadow-xs`}
+              >
+                {(currentTurnName[0] || 'P').toUpperCase()}
+              </div>
+            )}
             <span
               aria-hidden="true"
               className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full ${currentTurnTheme.bg} ring-2 ring-white dark:ring-slate-900`}
@@ -319,7 +334,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
               title={
                 isMyTurn && !room.awaitingMove
                   ? 'Tap dice to roll'
-                  : `Rolled ${room.diceValue}`
+                  : `Rolled ${shownDiceValue}`
               }
               className={`relative w-10 h-10 rounded-[9px] bg-gradient-to-b from-white to-slate-100 dark:from-slate-700 dark:to-slate-800 border border-slate-200/90 dark:border-slate-600/80 flex items-center justify-center shadow-[inset_0_-2px_0_rgba(15,23,42,0.12),0_1px_2px_rgba(15,23,42,0.08)] transition-transform duration-150 ${
                 canTapDice
@@ -328,7 +343,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
               } ${isRollingAnim ? 'animate-ludo-dice-roll shadow-md' : ''}`}
             >
               <svg viewBox="0 0 100 100" className="w-8 h-8">
-                {(DIE_PIPS[room.diceValue] ?? DIE_PIPS[1]).map(([cx, cy], idx) => (
+                {(DIE_PIPS[shownDiceValue] ?? DIE_PIPS[1]).map(([cx, cy], idx) => (
                   <circle
                     key={idx}
                     cx={cx}
@@ -349,9 +364,20 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
         </p>
       )}
       {actionError && (
-        <p className="mt-1 text-[10px] font-medium text-rose-600 dark:text-rose-400">
-          {actionError}
-        </p>
+        <div className="mt-1 flex items-center justify-between gap-2">
+          <p className="text-[10px] font-medium text-rose-600 dark:text-rose-400 leading-snug">
+            {actionError}
+          </p>
+          {onRetryAction && !isTurnSubmitting && (
+            <button
+              type="button"
+              onClick={onRetryAction}
+              className="px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 active:scale-95 text-white text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
       )}
     </section>
   );

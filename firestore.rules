@@ -47,8 +47,9 @@ service cloud.firestore {
           'roomCode', 'hostUid', 'status', 'roundState', 'roundNumber',
           'memberUids', 'seats', 'tokens', 'captures', 'placements',
           'turnColor', 'diceValue', 'awaitingMove', 'consecutiveSixes',
-          'turnDeadlineMs', 'lastEvent', 'createdAt', 'updatedAt'
+          'turnDeadlineMs', 'lastEvent', 'createdAt', 'updatedAt', 'expiresAt'
         ])
+        && (!('expiresAt' in data) || data.expiresAt is timestamp)
         && isValidRoomCode(data.roomCode)
         && isValidId(data.hostUid)
         && data.status in ['open', 'closed']
@@ -94,7 +95,8 @@ service cloud.firestore {
 
     function isValidRoomReaction(data) {
       return data.keys().hasAll(['uid', 'senderName', 'kind', 'text', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'senderName', 'kind', 'text', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'senderName', 'kind', 'text', 'createdAt', 'expiresAt'])
+        && (!('expiresAt' in data) || data.expiresAt is timestamp)
         && isValidId(data.uid)
         && data.senderName is string
         && data.senderName.size() >= 1
@@ -104,6 +106,51 @@ service cloud.firestore {
         && data.text.size() >= 1
         && data.text.size() <= 120
         && data.createdAt is timestamp;
+    }
+
+    function isValidExpiresAt(ts) {
+      return ts is timestamp && ts > request.time && ts <= request.time + duration.value(8, 'd');
+    }
+
+    function isValidRoomPresence(data) {
+      return data.keys().hasAll(['uid', 'online', 'lastSeenAt'])
+        && data.keys().hasOnly(['uid', 'online', 'lastSeenAt'])
+        && isValidId(data.uid)
+        && data.online is bool
+        && data.lastSeenAt is timestamp;
+    }
+
+    function isFinishedOrUnseated(seatUid, tokenList) {
+      return seatUid == null || tokenList == [56, 56, 56, 56];
+    }
+
+    function unfinishedSeatCount(seats, tokens) {
+      return (isFinishedOrUnseated(seats.red, tokens.red) ? 0 : 1)
+        + (isFinishedOrUnseated(seats.green, tokens.green) ? 0 : 1)
+        + (isFinishedOrUnseated(seats.yellow, tokens.yellow) ? 0 : 1)
+        + (isFinishedOrUnseated(seats.blue, tokens.blue) ? 0 : 1);
+    }
+
+    function isSingleStepToFinish(prevTokens, nextTokens) {
+      return prevTokens != [56, 56, 56, 56]
+        && nextTokens == [56, 56, 56, 56]
+        && (
+          (prevTokens[0] < 56 && 56 - prevTokens[0] <= 6 && prevTokens[1] == 56 && prevTokens[2] == 56 && prevTokens[3] == 56)
+          || (prevTokens[1] < 56 && 56 - prevTokens[1] <= 6 && prevTokens[0] == 56 && prevTokens[2] == 56 && prevTokens[3] == 56)
+          || (prevTokens[2] < 56 && 56 - prevTokens[2] <= 6 && prevTokens[0] == 56 && prevTokens[1] == 56 && prevTokens[3] == 56)
+          || (prevTokens[3] < 56 && 56 - prevTokens[3] <= 6 && prevTokens[0] == 56 && prevTokens[1] == 56 && prevTokens[2] == 56)
+        );
+    }
+
+    function isValidWinningTurnTransition(prev, next) {
+      return next.placements.hasAll(prev.placements)
+        && unfinishedSeatCount(next.seats, next.tokens) <= 1
+        && (
+          (prev.turnColor == 'red' && isSingleStepToFinish(prev.tokens.red, next.tokens.red) && next.tokens.green == prev.tokens.green && next.tokens.yellow == prev.tokens.yellow && next.tokens.blue == prev.tokens.blue)
+          || (prev.turnColor == 'green' && isSingleStepToFinish(prev.tokens.green, next.tokens.green) && next.tokens.red == prev.tokens.red && next.tokens.yellow == prev.tokens.yellow && next.tokens.blue == prev.tokens.blue)
+          || (prev.turnColor == 'yellow' && isSingleStepToFinish(prev.tokens.yellow, next.tokens.yellow) && next.tokens.red == prev.tokens.red && next.tokens.green == prev.tokens.green && next.tokens.blue == prev.tokens.blue)
+          || (prev.turnColor == 'blue' && isSingleStepToFinish(prev.tokens.blue, next.tokens.blue) && next.tokens.red == prev.tokens.red && next.tokens.green == prev.tokens.green && next.tokens.yellow == prev.tokens.yellow)
+        );
     }
 
     // User Profiles (strictly private to owner)
@@ -141,20 +188,21 @@ service cloud.firestore {
         && incoming().memberUids.size() == 1
         && incoming().memberUids[0] == request.auth.uid
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt));
 
       allow update: if isSignedIn()
         && isValidRoomCode(roomCode)
         && existing().status != 'closed'
         && isValidLudoRoom(incoming())
         && incoming().roomCode == existing().roomCode
-        && incoming().hostUid == existing().hostUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
           // Action 1: New player joins lobby
           (
-            existing().roundState == 'lobby'
+            incoming().hostUid == existing().hostUid
+            && existing().roundState == 'lobby'
             && !(request.auth.uid in existing().memberUids)
             && existing().memberUids.size() < 4
             && incoming().memberUids.hasAll(existing().memberUids)
@@ -164,7 +212,8 @@ service cloud.firestore {
           )
           // Action 2: Host starts match or triggers rematch
           || (
-            request.auth.uid == existing().hostUid
+            incoming().hostUid == existing().hostUid
+            && request.auth.uid == existing().hostUid
             && existing().memberUids.size() >= 2
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'roundState', 'roundNumber', 'seats', 'tokens', 'captures',
@@ -173,9 +222,19 @@ service cloud.firestore {
             ])
           )
           // Action 3: Active member plays turn (roll, move, or auto-move timeout)
+          // Round can only transition to round_over via a legitimate winning move finishing <= 1 remaining player.
           || (
-            request.auth.uid in existing().memberUids
+            incoming().hostUid == existing().hostUid
+            && request.auth.uid in existing().memberUids
             && existing().roundState == 'active'
+            && (
+              incoming().roundState == 'active'
+              || (
+                incoming().roundState == 'round_over'
+                && isValidWinningTurnTransition(existing(), incoming())
+              )
+            )
+            && incoming().placements.hasAll(existing().placements)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'tokens', 'captures', 'placements', 'roundState', 'turnColor',
               'diceValue', 'awaitingMove', 'consecutiveSixes', 'turnDeadlineMs',
@@ -184,7 +243,8 @@ service cloud.firestore {
           )
           // Action 4: Host kicks a player or non-host member leaves self
           || (
-            (
+            incoming().hostUid == existing().hostUid
+            && (
               (
                 request.auth.uid == existing().hostUid
                 && existing().memberUids.hasAll(incoming().memberUids)
@@ -200,16 +260,86 @@ service cloud.firestore {
               )
             )
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'memberUids', 'seats', 'turnColor', 'roundState', 'placements',
+              'memberUids', 'seats', 'tokens', 'turnColor', 'roundState', 'placements',
               'awaitingMove', 'consecutiveSixes', 'turnDeadlineMs',
               'lastEvent', 'updatedAt'
             ])
+            && (incoming().tokens.red == existing().tokens.red || (incoming().seats.red == null && incoming().tokens.red == [-1, -1, -1, -1]))
+            && (incoming().tokens.green == existing().tokens.green || (incoming().seats.green == null && incoming().tokens.green == [-1, -1, -1, -1]))
+            && (incoming().tokens.yellow == existing().tokens.yellow || (incoming().seats.yellow == null && incoming().tokens.yellow == [-1, -1, -1, -1]))
+            && (incoming().tokens.blue == existing().tokens.blue || (incoming().seats.blue == null && incoming().tokens.blue == [-1, -1, -1, -1]))
           )
-          // Action 5: Host closes room (terminal lock)
+          // Action 5: Host closes room (terminal lock, shortens TTL expiresAt for cleanup)
           || (
-            request.auth.uid == existing().hostUid
+            incoming().hostUid == existing().hostUid
+            && request.auth.uid == existing().hostUid
             && incoming().status == 'closed'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'expiresAt', 'updatedAt'])
+          )
+          // Action 6: Seated lobby member chooses an unoccupied color seat
+          || (
+            incoming().hostUid == existing().hostUid
+            && existing().roundState == 'lobby'
+            && incoming().roundState == 'lobby'
+            && request.auth.uid in existing().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['seats', 'turnColor', 'lastEvent', 'updatedAt'])
+            && (
+              (incoming().seats.red == request.auth.uid ? 1 : 0)
+              + (incoming().seats.green == request.auth.uid ? 1 : 0)
+              + (incoming().seats.yellow == request.auth.uid ? 1 : 0)
+              + (incoming().seats.blue == request.auth.uid ? 1 : 0)
+            ) == 1
+            && (incoming().seats.red == existing().seats.red || (existing().seats.red == request.auth.uid && incoming().seats.red == null) || (existing().seats.red == null && incoming().seats.red == request.auth.uid))
+            && (incoming().seats.green == existing().seats.green || (existing().seats.green == request.auth.uid && incoming().seats.green == null) || (existing().seats.green == null && incoming().seats.green == request.auth.uid))
+            && (incoming().seats.yellow == existing().seats.yellow || (existing().seats.yellow == request.auth.uid && incoming().seats.yellow == null) || (existing().seats.yellow == null && incoming().seats.yellow == request.auth.uid))
+            && (incoming().seats.blue == existing().seats.blue || (existing().seats.blue == request.auth.uid && incoming().seats.blue == null) || (existing().seats.blue == null && incoming().seats.blue == request.auth.uid))
+          )
+          // Action 7: Host returns finished room back to lobby (works even with 1 player left)
+          || (
+            incoming().hostUid == existing().hostUid
+            && request.auth.uid == existing().hostUid
+            && existing().roundState == 'round_over'
+            && incoming().roundState == 'lobby'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'roundState', 'roundNumber', 'seats', 'tokens', 'captures',
+              'placements', 'turnColor', 'diceValue', 'awaitingMove',
+              'consecutiveSixes', 'turnDeadlineMs', 'lastEvent', 'updatedAt'
+            ])
+          )
+          // Action 8: Member takes over host role only when current host is offline or stale (> 45s)
+          || (
+            request.auth.uid in existing().memberUids
+            && request.auth.uid != existing().hostUid
+            && incoming().hostUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['hostUid', 'lastEvent', 'updatedAt'])
+            && (
+              (
+                exists(/databases/$(database)/documents/rooms/$(roomCode)/presence/$(existing().hostUid))
+                && (
+                  get(/databases/$(database)/documents/rooms/$(roomCode)/presence/$(existing().hostUid)).data.online == false
+                  || get(/databases/$(database)/documents/rooms/$(roomCode)/presence/$(existing().hostUid)).data.lastSeenAt < request.time - duration.value(45, 's')
+                )
+              )
+              || (
+                !exists(/databases/$(database)/documents/rooms/$(roomCode)/presence/$(existing().hostUid))
+                && existing().createdAt < request.time - duration.value(25, 's')
+              )
+            )
+          )
+          // Action 9: Host manually ends an active match early (End Game)
+          || (
+            incoming().hostUid == existing().hostUid
+            && request.auth.uid == existing().hostUid
+            && existing().roundState == 'active'
+            && incoming().roundState == 'round_over'
+            && incoming().awaitingMove == false
+            && incoming().consecutiveSixes == 0
+            && incoming().placements.hasAll(existing().placements)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'roundState', 'placements', 'awaitingMove', 'consecutiveSixes',
+              'lastEvent', 'updatedAt'
+            ])
           )
         );
 
@@ -265,9 +395,49 @@ service cloud.firestore {
           && isValidRoomReaction(incoming())
           && incoming().uid == request.auth.uid
           && incoming().createdAt == request.time
+          && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt))
           && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids;
 
         allow update, delete: if false;
+      }
+
+      // Subcollection: Lightweight Heartbeat Presence (for offline host handover)
+      match /presence/{memberUid} {
+        allow get, list: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && (
+            request.auth.uid == memberUid
+            || request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+          );
+
+        allow create: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(memberUid)
+          && request.auth.uid == memberUid
+          && isValidRoomPresence(incoming())
+          && incoming().uid == request.auth.uid
+          && incoming().lastSeenAt == request.time
+          && (
+            request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            || request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+          );
+
+        allow update: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(memberUid)
+          && request.auth.uid == memberUid
+          && isValidRoomPresence(incoming())
+          && incoming().uid == existing().uid
+          && incoming().lastSeenAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['online', 'lastSeenAt']);
+
+        allow delete: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(memberUid)
+          && (
+            request.auth.uid == memberUid
+            || get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostUid == request.auth.uid
+          );
       }
     }
   }

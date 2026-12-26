@@ -22,28 +22,17 @@ import {
   X,
 } from 'lucide-react';
 import {
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-} from 'firebase/firestore';
-import { db } from '../firebase';
-import {
-  calibrateServerClockOffset,
+  claimSeatColorTransaction,
   closeLudoRoom,
   commitDiceRollTransaction,
   commitEndGameTransaction,
-  commitHumanDiceRoll,
-  commitHumanTokenMove,
   commitRecoverStuckTurnTransaction,
   commitTokenMoveTransaction,
   compressAvatarFile,
-  fetchRoomFromServer,
   formatFirestoreErrorMessage,
   getEstimatedServerNowMs,
   kickOrLeaveRoom,
+  returnRoomToLobby,
   sendRoomReaction,
   setActiveRoomCode,
   startOrRematchRoom,
@@ -53,14 +42,11 @@ import {
   LudoRoomDoc,
   PlayerColor,
   RoomMember,
-  RoomReaction,
   UserProfile,
 } from '../types';
 import {
   COLOR_LABELS,
   COLOR_THEMES,
-  computeFinalPlacements,
-  computeProgressPath,
   getBoardRotationDeg,
   getLegalTokenIds,
   getTokenBoardPosition,
@@ -69,16 +55,14 @@ import {
   PLAYER_ORDER,
 } from '../utils/ludoEngine';
 import {
-  playCaptureSound,
-  playCoinHomeSound,
   playDiceSound,
-  playMoveSound,
-  playReactionSound,
   playTurnStartSound,
-  playWinSound,
   triggerHaptic,
   unlockAudio,
 } from '../utils/soundFx';
+import { useBoardAnimation } from '../hooks/useBoardAnimation';
+import { useDiceAnim } from '../hooks/useDiceAnim';
+import { useRoomSync } from '../hooks/useRoomSync';
 import { LudoBoardSvg } from './LudoBoardSvg';
 import { TurnDiceHud } from './TurnDiceHud';
 import { WinnerFireworks } from './WinnerFireworks';
@@ -90,6 +74,7 @@ interface LudoRoomViewProps {
   onToggleSound: () => void;
   onUpdateProfile: (next: UserProfile) => Promise<void>;
   onExitRoom: () => void;
+  onRegisterBackHandler?: (handler: (() => 'stay' | 'exit') | null) => void;
 }
 
 const DEFAULT_QUICK_EMOJIS = ['👏', '🔥', '😂', '😮', '🎉', '😭'];
@@ -132,19 +117,6 @@ function saveQuickEmojis(list: string[]) {
 
 const PLACEMENT_LABELS = ['1st Place', '2nd Place', '3rd Place', '4th Place'];
 
-const STEP_HOP_MS = 135;
-
-function cloneTokens(
-  tokens: Record<PlayerColor, number[]>
-): Record<PlayerColor, number[]> {
-  return {
-    red: [...(tokens.red ?? [-1, -1, -1, -1])],
-    green: [...(tokens.green ?? [-1, -1, -1, -1])],
-    yellow: [...(tokens.yellow ?? [-1, -1, -1, -1])],
-    blue: [...(tokens.blue ?? [-1, -1, -1, -1])],
-  };
-}
-
 export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   roomCode,
   currentUser,
@@ -152,19 +124,15 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   onToggleSound,
   onUpdateProfile,
   onExitRoom,
+  onRegisterBackHandler,
 }) => {
-  const [room, setRoom] = useState<LudoRoomDoc | null>(null);
-  const [membersMap, setMembersMap] = useState<Record<string, RoomMember>>({});
-  const [roomNotice, setRoomNotice] = useState<string | null>(null);
-  const [syncWarning, setSyncWarning] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [isTurnSubmitting, setIsTurnSubmitting] = useState(false);
-  const [isRollingAnim, setIsRollingAnim] = useState(false);
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
-  const [syncRetryGen, setSyncRetryGen] = useState(0);
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
   const [showEndGameConfirm, setShowEndGameConfirm] = useState(false);
+  const [kickTarget, setKickTarget] = useState<{ uid: string; name: string } | null>(null);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [draftName, setDraftName] = useState(currentUser.displayName);
   const [draftAvatar, setDraftAvatar] = useState(currentUser.avatarData);
@@ -175,68 +143,32 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [customEmojiInput, setCustomEmojiInput] = useState('');
   const [emojiPickerError, setEmojiPickerError] = useState<string | null>(null);
-  const [displayedTokens, setDisplayedTokens] = useState<Record<PlayerColor, number[]> | null>(null);
-  const [hoppingToken, setHoppingToken] = useState<{ color: PlayerColor; id: number } | null>(null);
-  const [isAnimatingMove, setIsAnimatingMove] = useState(false);
-  const [floatingEmoji, setFloatingEmoji] = useState<{
-    id: string;
-    emoji: string;
-    sender: string;
-  } | null>(null);
-  const [swordSlash, setSwordSlash] = useState<{
-    id: string;
-    topPct: number;
-    leftPct: number;
-  } | null>(null);
-  const [homeCelebration, setHomeCelebration] = useState<{
-    id: string;
-    headline: string;
-    subtitle: string;
-    color: PlayerColor;
-  } | null>(null);
 
-  const prevEventRef = useRef<string>('');
-  const prevRoundStateRef = useRef<string>('');
-  const prevRoundNumberRef = useRef<number>(0);
-  const prevAwaitingMoveRef = useRef<boolean>(false);
-  const prevTokensRef = useRef<Record<PlayerColor, number[]> | null>(null);
-  const prevCapturesRef = useRef<Record<PlayerColor, number>>({
-    red: 0,
-    green: 0,
-    yellow: 0,
-    blue: 0,
-  });
-  const prevUpdatedAtMsRef = useRef<number>(0);
-  const hasLiveSnapshotRef = useRef<boolean>(false);
-  const lastSnapshotAtRef = useRef<number>(Date.now());
-  const lastServerAckAtRef = useRef<number>(Date.now());
-  const wasBackgroundedAtRef = useRef<number>(0);
-  const syncRetryCountRef = useRef<number>(0);
-  const syncRetryTimerRef = useRef<number | null>(null);
-  const prevReactionIdRef = useRef<string>('');
-  const reactionsInitializedRef = useRef<boolean>(false);
   const turnWriteInFlightRef = useRef<boolean>(false);
-  const animTimerRef = useRef<number | null>(null);
-  const animSafetyTimerRef = useRef<number | null>(null);
-  const animSeqRef = useRef<number>(0);
-  const diceEndTimerRef = useRef<number | null>(null);
-  const lastLocalRollAtRef = useRef<number>(0);
-  const diceLandingAtRef = useRef<number>(0);
+  const lastFailedTurnRef = useRef<
+    | { type: 'roll'; isAuto: boolean }
+    | { type: 'move'; tokenId: number; isAuto: boolean }
+    | { type: 'recover' }
+    | null
+  >(null);
+  const lastFailedLobbyRef = useRef<
+    | { type: 'start' }
+    | { type: 'rematch' }
+    | { type: 'lobby' }
+    | { type: 'seat'; color: PlayerColor }
+    | { type: 'kick'; targetUid: string }
+    | { type: 'leave' }
+    | { type: 'end' }
+    | null
+  >(null);
+  const [hasTurnRetry, setHasTurnRetry] = useState(false);
+  const [hasLobbyRetry, setHasLobbyRetry] = useState(false);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
-  const membersMapRef = useRef<Record<string, RoomMember>>(membersMap);
-  const roomRef = useRef<LudoRoomDoc | null>(room);
-
-  useEffect(() => {
-    roomRef.current = room;
-  }, [room]);
+  const membersMapRef = useRef<Record<string, RoomMember>>({});
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
-
-  useEffect(() => {
-    membersMapRef.current = membersMap;
-  }, [membersMap]);
 
   // Keep mobile WebAudio unlocked across background/tab switches
   useEffect(() => {
@@ -247,499 +179,73 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     return () => window.removeEventListener('pointerdown', handleGesture);
   }, []);
 
-  const clearStepAnimation = useCallback(() => {
-    animSeqRef.current += 1;
-    if (animTimerRef.current !== null) {
-      window.clearTimeout(animTimerRef.current);
-      animTimerRef.current = null;
-    }
-    if (animSafetyTimerRef.current !== null) {
-      window.clearTimeout(animSafetyTimerRef.current);
-      animSafetyTimerRef.current = null;
-    }
+  const {
+    isRollingAnim,
+    localDiceValue,
+    setLocalDiceValue,
+    lastLocalRollAtRef,
+    diceLandingAtRef,
+    startDiceRollAnim,
+    stopDiceAnim,
+    resetDiceAnim,
+    beginLocalRoll,
+  } = useDiceAnim();
+
+  const {
+    displayedTokens,
+    hoppingToken,
+    isAnimatingMove,
+    swordSlash,
+    homeCelebration,
+    resetBoardAnimation,
+    animateSnapshotTransition,
+  } = useBoardAnimation({
+    soundEnabledRef,
+    membersMapRef,
+    lastLocalRollAtRef,
+    diceLandingAtRef,
+    startDiceRollAnim,
+  });
+
+  const handleResetTurnRetry = useCallback(() => {
+    lastFailedTurnRef.current = null;
+    setHasTurnRetry(false);
   }, []);
 
-  useEffect(() => () => {
-    clearStepAnimation();
-    if (diceEndTimerRef.current !== null) window.clearTimeout(diceEndTimerRef.current);
-    if (syncRetryTimerRef.current !== null) window.clearTimeout(syncRetryTimerRef.current);
-  }, [clearStepAnimation]);
-
-  const startDiceRollAnim = useCallback((durationMs = 660) => {
-    if (diceEndTimerRef.current !== null) window.clearTimeout(diceEndTimerRef.current);
-    setIsRollingAnim(true);
-    diceEndTimerRef.current = window.setTimeout(() => {
-      diceEndTimerRef.current = null;
-      setIsRollingAnim(false);
-    }, durationMs);
+  const handleResetActionError = useCallback(() => {
+    setActionError(null);
   }, []);
 
-  // Re-sync live Firestore stream when returning from background/WhatsApp or reconnecting
-  useEffect(() => {
-    const onVisibility = () => {
-      if (document.hidden) {
-        wasBackgroundedAtRef.current = Date.now();
-        return;
-      }
-      const hiddenDuration =
-        wasBackgroundedAtRef.current > 0
-          ? Date.now() - wasBackgroundedAtRef.current
-          : 0;
-      const staleDuration = Date.now() - lastSnapshotAtRef.current;
-      if (hiddenDuration > 3500 || staleDuration > 12000) {
-        setSyncRetryGen((g) => g + 1);
-      }
-    };
-    const onOnline = () => {
-      setSyncWarning(null);
-      setSyncRetryGen((g) => g + 1);
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('online', onOnline);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('online', onOnline);
-    };
-  }, []);
+  const handleServerAckDiceClear = useCallback(() => {
+    setLocalDiceValue(null);
+  }, [setLocalDiceValue]);
 
-  // Active-match watchdog: detects silently stalled mobile listeners and resyncs from server
-  useEffect(() => {
-    let cancelled = false;
-    const interval = window.setInterval(async () => {
-      const currentRoom = roomRef.current;
-      if (
-        !currentRoom ||
-        currentRoom.status !== 'open' ||
-        currentRoom.roundState !== 'active'
-      ) {
-        return;
-      }
-      if (
-        document.hidden ||
-        turnWriteInFlightRef.current ||
-        Date.now() - lastServerAckAtRef.current < 7000
-      ) {
-        return;
-      }
-
-      const serverRoom = await fetchRoomFromServer(roomCode);
-      if (cancelled || !serverRoom) return;
-
-      lastServerAckAtRef.current = Date.now();
-      const latestLocal = roomRef.current;
-      if (!latestLocal) return;
-
-      const localUpdatedMs = latestLocal.updatedAt?.toMillis?.() ?? 0;
-      const serverUpdatedMs = serverRoom.updatedAt?.toMillis?.() ?? 0;
-      const diverged =
-        serverRoom.turnColor !== latestLocal.turnColor ||
-        serverRoom.awaitingMove !== latestLocal.awaitingMove ||
-        serverRoom.diceValue !== latestLocal.diceValue ||
-        serverRoom.lastEvent !== latestLocal.lastEvent ||
-        serverRoom.roundState !== latestLocal.roundState ||
-        serverRoom.roundNumber !== latestLocal.roundNumber ||
-        (serverUpdatedMs > 0 && serverUpdatedMs !== localUpdatedMs);
-
-      if (diverged) {
-        setSyncRetryGen((g) => g + 1);
-      }
-    }, 4000);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-    };
-  }, [roomCode]);
-
-  // Subscribe to room document with transient-error backoff & clock calibration
-  useEffect(() => {
-    setRoomNotice(null);
-    setSyncWarning(null);
-    if (syncRetryGen === 0) {
-      setActionError(null);
-      prevTokensRef.current = null;
-      prevRoundStateRef.current = '';
-      prevRoundNumberRef.current = 0;
-      prevAwaitingMoveRef.current = false;
-      prevEventRef.current = '';
-      prevUpdatedAtMsRef.current = 0;
-      hasLiveSnapshotRef.current = false;
-    }
-
-    const unsub = onSnapshot(
-      doc(db, 'rooms', roomCode),
-      (snap) => {
-        syncRetryCountRef.current = 0;
-        lastSnapshotAtRef.current = Date.now();
-        if (!snap.metadata.fromCache) {
-          lastServerAckAtRef.current = Date.now();
-        }
-        setSyncWarning(null);
-
-        if (!snap.exists()) {
-          clearStepAnimation();
-          setIsAnimatingMove(false);
-          setHoppingToken(null);
-          setActiveRoomCode(null);
-          setRoom(null);
-          setDisplayedTokens(null);
-          setRoomNotice('This Ludo room no longer exists.');
-          return;
-        }
-        const data = snap.data() as LudoRoomDoc;
-        if (data.status === 'closed') {
-          clearStepAnimation();
-          setIsAnimatingMove(false);
-          setHoppingToken(null);
-          setActiveRoomCode(null);
-          setRoom(data);
-          setDisplayedTokens(cloneTokens(data.tokens));
-          setRoomNotice('The host has closed this Ludo room.');
-          return;
-        }
-        if (!data.memberUids.includes(currentUser.uid)) {
-          clearStepAnimation();
-          setIsAnimatingMove(false);
-          setHoppingToken(null);
-          setActiveRoomCode(null);
-          setRoom(null);
-          setDisplayedTokens(null);
-          setRoomNotice('You are no longer seated in this room.');
-          return;
-        }
-
-        // Calibrate device clock vs Firestore server time on live server-confirmed transitions
-        const updatedAtMs = data.updatedAt?.toMillis?.() ?? 0;
-        const recentlyWokeFromBg =
-          wasBackgroundedAtRef.current > 0 &&
-          Date.now() - wasBackgroundedAtRef.current < 4000;
-        if (
-          hasLiveSnapshotRef.current &&
-          !snap.metadata.fromCache &&
-          !snap.metadata.hasPendingWrites &&
-          !recentlyWokeFromBg &&
-          updatedAtMs > 0 &&
-          updatedAtMs !== prevUpdatedAtMsRef.current
-        ) {
-          calibrateServerClockOffset(updatedAtMs, Date.now());
-        }
-        if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) {
-          hasLiveSnapshotRef.current = true;
-        }
-        if (updatedAtMs > 0) {
-          prevUpdatedAtMsRef.current = updatedAtMs;
-        }
-
-        const soundOn = soundEnabledRef.current;
-        const prevTokens = prevTokensRef.current;
-        const prevRoundState = prevRoundStateRef.current;
-        const prevRoundNumber = prevRoundNumberRef.current;
-        const prevAwaitingMove = prevAwaitingMoveRef.current;
-        const prevEvent = prevEventRef.current;
-        const prevCaptures = prevCapturesRef.current;
-        const isRecentLocalRoll = Date.now() - lastLocalRollAtRef.current < 1600;
-
-        const isResetOrFirst =
-          !prevTokens ||
-          data.roundState === 'lobby' ||
-          (prevRoundNumber !== 0 && prevRoundNumber !== data.roundNumber) ||
-          (prevRoundState !== 'active' && data.roundState === 'active');
-
-        if (isResetOrFirst) {
-          clearStepAnimation();
-          setDisplayedTokens(cloneTokens(data.tokens));
-          setHoppingToken(null);
-          setIsAnimatingMove(false);
-        } else {
-          // Detect forward coin movement and any captured coins
-          let moved: { color: PlayerColor; id: number; from: number; to: number } | null = null;
-          let movedForwardCount = 0;
-          let hadCapture = false;
-          let capturedHit: { id: string; topPct: number; leftPct: number } | null = null;
-
-          for (const color of PLAYER_ORDER) {
-            const oldArr = prevTokens[color] ?? [];
-            const newArr = data.tokens[color] ?? [];
-            for (let id = 0; id < 4; id++) {
-              const from = oldArr[id] ?? -1;
-              const to = newArr[id] ?? -1;
-              if (from !== to) {
-                if (to === -1 && from !== -1) {
-                  hadCapture = true;
-                  const hitPos = getTokenBoardPosition(color, id, from);
-                  capturedHit = {
-                    id: `${Date.now()}-${color}-${id}`,
-                    topPct: (hitPos.row / 15) * 100,
-                    leftPct: (hitPos.col / 15) * 100,
-                  };
-                } else if (to !== -1) {
-                  movedForwardCount += 1;
-                  if (!moved) {
-                    moved = { color, id, from, to };
-                  }
-                }
-              }
-            }
-          }
-
-          const tokensChanged = movedForwardCount > 0 || hadCapture;
-
-          // If reconnecting after missing multiple turns, snap directly instead of animating stale steps
-          if (moved && movedForwardCount === 1) {
-            clearStepAnimation();
-            const mySeq = animSeqRef.current;
-            const hasCapturedBeforeMove = (prevCaptures[moved.color] ?? 0) >= 1;
-            const steps = computeProgressPath(
-              moved.from,
-              moved.to,
-              hasCapturedBeforeMove
-            );
-
-            if (steps.length > 0 && steps.length <= 7) {
-              const working = cloneTokens(prevTokens);
-              const finalTokens = cloneTokens(data.tokens);
-              const reachedRoundOver =
-                prevRoundState !== data.roundState && data.roundState === 'round_over';
-
-              let hopStartDelayMs = 0;
-              if (!isRecentLocalRoll && !prevAwaitingMove) {
-                playDiceSound(soundOn);
-                startDiceRollAnim(440);
-                hopStartDelayMs = 440;
-              } else if (isRecentLocalRoll && Date.now() < diceLandingAtRef.current) {
-                hopStartDelayMs = Math.max(0, diceLandingAtRef.current - Date.now());
-              }
-
-              setIsAnimatingMove(true);
-              setHoppingToken({ color: moved.color, id: moved.id });
-
-              // Safety release so background-throttled timers can never lock UI/turns
-              animSafetyTimerRef.current = window.setTimeout(() => {
-                if (animSeqRef.current !== mySeq) return;
-                clearStepAnimation();
-                setDisplayedTokens(finalTokens);
-                setHoppingToken(null);
-                setIsAnimatingMove(false);
-              }, hopStartDelayMs + steps.length * STEP_HOP_MS + 1400);
-
-              const advanceStep = (idx: number) => {
-                if (animSeqRef.current !== mySeq) return;
-                working[moved!.color][moved!.id] = steps[idx];
-                setDisplayedTokens(cloneTokens(working));
-                playMoveSound(soundEnabledRef.current, idx);
-
-                if (idx + 1 < steps.length) {
-                  animTimerRef.current = window.setTimeout(
-                    () => advanceStep(idx + 1),
-                    STEP_HOP_MS
-                  );
-                } else {
-                  animTimerRef.current = window.setTimeout(() => {
-                    if (animSeqRef.current !== mySeq) return;
-                    if (animSafetyTimerRef.current !== null) {
-                      window.clearTimeout(animSafetyTimerRef.current);
-                      animSafetyTimerRef.current = null;
-                    }
-                    setDisplayedTokens(finalTokens);
-                    setHoppingToken(null);
-                    setIsAnimatingMove(false);
-                    animTimerRef.current = null;
-                    if (hadCapture) {
-                      if (capturedHit) {
-                        setSwordSlash(capturedHit);
-                      }
-                      playCaptureSound(soundEnabledRef.current);
-                      triggerHaptic([24, 30, 42]);
-                    } else if (moved!.to === 56 && moved!.from !== 56 && !reachedRoundOver) {
-                      const finishedCount = (finalTokens[moved!.color] ?? []).filter(
-                        (p) => p === 56
-                      ).length;
-                      const headline =
-                        finishedCount === 1
-                          ? 'Good Job!'
-                          : finishedCount === 2
-                          ? 'Great Job!'
-                          : finishedCount === 3
-                          ? 'Awesome!'
-                          : 'Finished!';
-                      const moverName =
-                        membersMapRef.current[data.seats[moved!.color] ?? '']?.displayName ||
-                        COLOR_LABELS[moved!.color];
-                      setHomeCelebration({
-                        id: `${Date.now()}-${moved!.color}-${finishedCount}`,
-                        headline,
-                        subtitle: `${moverName} · ${finishedCount}/4 Home`,
-                        color: moved!.color,
-                      });
-                      playCoinHomeSound(soundEnabledRef.current, finishedCount);
-                      triggerHaptic([20, 35, 25, 35, 45]);
-                    }
-                    if (reachedRoundOver) {
-                      playWinSound(soundEnabledRef.current);
-                      triggerHaptic([25, 40, 25, 40, 60]);
-                    }
-                  }, hadCapture ? 110 : 65);
-                }
-              };
-
-              if (hopStartDelayMs > 0) {
-                animTimerRef.current = window.setTimeout(
-                  () => advanceStep(0),
-                  hopStartDelayMs
-                );
-              } else {
-                advanceStep(0);
-              }
-            } else {
-              setDisplayedTokens(cloneTokens(data.tokens));
-              setHoppingToken(null);
-              setIsAnimatingMove(false);
-            }
-          } else {
-            // Preserve active hop animations across non-token metadata/server-ack snapshots
-            if (tokensChanged) {
-              clearStepAnimation();
-              setDisplayedTokens(cloneTokens(data.tokens));
-              setHoppingToken(null);
-              setIsAnimatingMove(false);
-            }
-
-            if (prevRoundState && prevRoundState !== data.roundState) {
-              if (data.roundState === 'round_over') {
-                playWinSound(soundOn);
-              }
-            } else if (prevEvent && prevEvent !== data.lastEvent) {
-              const ev = data.lastEvent.toLowerCase();
-              if (ev.includes('rolled') && !isRecentLocalRoll) {
-                playDiceSound(soundOn);
-                startDiceRollAnim(460);
-              }
-            }
-          }
-        }
-
-        prevTokensRef.current = cloneTokens(data.tokens);
-        prevCapturesRef.current = { ...data.captures };
-        prevEventRef.current = data.lastEvent;
-        prevRoundStateRef.current = data.roundState;
-        prevRoundNumberRef.current = data.roundNumber;
-        prevAwaitingMoveRef.current = data.awaitingMove;
-
-        setRoom(data);
-      },
-      (err) => {
-        const msg = err.message || 'Unable to sync room updates.';
-        const lower = msg.toLowerCase();
-        if (lower.includes('permission-denied') || lower.includes('not-found')) {
-          setRoomNotice(msg);
-          return;
-        }
-        if (syncRetryCountRef.current < 6) {
-          syncRetryCountRef.current += 1;
-          setSyncWarning('Connection interrupted — reconnecting...');
-          if (syncRetryTimerRef.current !== null) {
-            window.clearTimeout(syncRetryTimerRef.current);
-          }
-          syncRetryTimerRef.current = window.setTimeout(() => {
-            syncRetryTimerRef.current = null;
-            setSyncRetryGen((g) => g + 1);
-          }, Math.min(5000, 1400 * syncRetryCountRef.current));
-        } else {
-          setRoomNotice(msg);
-        }
-      }
-    );
-    return () => {
-      clearStepAnimation();
-      if (syncRetryTimerRef.current !== null) {
-        window.clearTimeout(syncRetryTimerRef.current);
-        syncRetryTimerRef.current = null;
-      }
-      unsub();
-    };
-  }, [roomCode, currentUser.uid, syncRetryGen, clearStepAnimation, startDiceRollAnim]);
-
-  // Subscribe to room members
-  useEffect(() => {
-    const unsub = onSnapshot(
-      collection(db, 'rooms', roomCode, 'members'),
-      (snap) => {
-        const next: Record<string, RoomMember> = {};
-        snap.docs.forEach((d) => {
-          const m = d.data() as RoomMember;
-          next[m.uid] = m;
-        });
-        setMembersMap(next);
-      },
-      () => {
-        // Handled cleanly if room closes or member removed
-      }
-    );
-    return () => unsub();
-  }, [roomCode]);
-
-  // Subscribe to quick emoji reactions
-  useEffect(() => {
-    const q = query(
-      collection(db, 'rooms', roomCode, 'reactions'),
-      orderBy('createdAt', 'desc'),
-      limit(1)
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const list: RoomReaction[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<RoomReaction, 'id'>),
-        }));
-
-        const newest = list[0];
-        if (!reactionsInitializedRef.current) {
-          reactionsInitializedRef.current = true;
-          prevReactionIdRef.current = newest?.id ?? '';
-          return;
-        }
-        if (newest && newest.id !== prevReactionIdRef.current) {
-          if (newest.uid !== currentUser.uid) {
-            playReactionSound(soundEnabledRef.current);
-          }
-          if (newest.kind === 'emoji') {
-            setFloatingEmoji({
-              id: newest.id,
-              emoji: newest.text,
-              sender: newest.senderName,
-            });
-          }
-          prevReactionIdRef.current = newest.id;
-        }
-      },
-      () => {
-        // Non-critical if user exited
-      }
-    );
-    return () => {
-      reactionsInitializedRef.current = false;
-      unsub();
-    };
-  }, [roomCode, currentUser.uid]);
+  const {
+    room,
+    membersMap,
+    presenceTick,
+    roomNotice,
+    syncWarning,
+    floatingEmoji,
+    isHostUidOffline,
+    triggerResync,
+  } = useRoomSync({
+    roomCode,
+    currentUser,
+    soundEnabledRef,
+    turnWriteInFlightRef,
+    onResetTurnRetry: handleResetTurnRetry,
+    onResetActionError: handleResetActionError,
+    onResetDiceAnim: resetDiceAnim,
+    onStopDiceAnim: stopDiceAnim,
+    onServerAckDiceClear: handleServerAckDiceClear,
+    onResetBoardAnimation: resetBoardAnimation,
+    onAnimateSnapshot: animateSnapshotTransition,
+  });
 
   useEffect(() => {
-    if (!floatingEmoji) return;
-    const timer = window.setTimeout(() => setFloatingEmoji(null), 3300);
-    return () => window.clearTimeout(timer);
-  }, [floatingEmoji]);
-
-  useEffect(() => {
-    if (!swordSlash) return;
-    const timer = window.setTimeout(() => setSwordSlash(null), 2100);
-    return () => window.clearTimeout(timer);
-  }, [swordSlash]);
-
-  useEffect(() => {
-    if (!homeCelebration) return;
-    const timer = window.setTimeout(() => setHomeCelebration(null), 2250);
-    return () => window.clearTimeout(timer);
-  }, [homeCelebration]);
+    membersMapRef.current = membersMap;
+  }, [membersMap]);
 
   const isHost = room?.hostUid === currentUser.uid;
   const myColor = useMemo(() => {
@@ -805,6 +311,17 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     [membersMap, currentUser.uid, currentUser.displayName]
   );
 
+  const getPlayerAvatar = useCallback(
+    (uid: string | null | undefined): string => {
+      if (!uid) return '';
+      if (uid === currentUser.uid) {
+        return currentUser.avatarData || membersMap[uid]?.avatarData || '';
+      }
+      return membersMap[uid]?.avatarData || '';
+    },
+    [membersMap, currentUser.uid, currentUser.avatarData]
+  );
+
   const resolveMemberName = useCallback(
     (uid: string | null | undefined, fallbackColor?: PlayerColor) => {
       if (!uid) return fallbackColor ? COLOR_LABELS[fallbackColor] : 'Player';
@@ -832,48 +349,34 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         triggerHaptic(10);
       }
 
-      const updatedAtMs = room.updatedAt?.toMillis?.();
-      const effectiveDeadlineMs =
-        typeof updatedAtMs === 'number' && Number.isFinite(updatedAtMs)
-          ? updatedAtMs + TURN_DURATION_MS
-          : room.turnDeadlineMs;
-      const msLeft = effectiveDeadlineMs - getEstimatedServerNowMs();
-
       turnWriteInFlightRef.current = true;
       setIsTurnSubmitting(true);
       setActionError(null);
+      lastFailedTurnRef.current = null;
+      setHasTurnRetry(false);
       try {
-        if (!isAuto && msLeft > 3500) {
-          const ok = await commitHumanTokenMove({
-            room,
-            tokenId,
-            resolvePlayerName: resolveMemberName,
-          });
-          if (!ok) {
-            setSyncRetryGen((g) => g + 1);
-          }
-        } else {
-          const res = await commitTokenMoveTransaction({
-            roomCode: room.roomCode,
-            expectedTurnColor: room.turnColor,
-            expectedDiceValue: room.diceValue,
-            expectedTurnDeadlineMs: room.turnDeadlineMs,
-            tokenId,
-            isAuto,
-            resolvePlayerName: resolveMemberName,
-          });
-          if (!res.committed) {
-            setSyncRetryGen((g) => g + 1);
-          }
+        const res = await commitTokenMoveTransaction({
+          roomCode: room.roomCode,
+          expectedTurnColor: room.turnColor,
+          expectedDiceValue: room.diceValue,
+          expectedTurnDeadlineMs: room.turnDeadlineMs,
+          tokenId,
+          isAuto,
+          resolvePlayerName: resolveMemberName,
+        });
+        if (!res.committed) {
+          triggerResync();
         }
       } catch (err) {
+        lastFailedTurnRef.current = { type: 'move', tokenId, isAuto };
+        setHasTurnRetry(true);
         setActionError(formatFirestoreErrorMessage(err, 'Failed to move token.'));
       } finally {
         turnWriteInFlightRef.current = false;
         setIsTurnSubmitting(false);
       }
     },
-    [room, isMyTurn, isAnimatingMove, resolveMemberName]
+    [room, isMyTurn, isAnimatingMove, resolveMemberName, triggerResync]
   );
 
   // Roll dice (fast optimistic updateDoc for human taps, atomic transaction near timeout)
@@ -892,53 +395,40 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       turnWriteInFlightRef.current = true;
       setIsTurnSubmitting(true);
       setActionError(null);
+      lastFailedTurnRef.current = null;
+      setHasTurnRetry(false);
 
       const expectedRoomCode = room.roomCode;
       const expectedTurnColor = room.turnColor;
       const expectedTurnDeadlineMs = room.turnDeadlineMs;
       const rolled = Math.floor(Math.random() * 6) + 1;
 
-      const updatedAtMs = room.updatedAt?.toMillis?.();
-      const effectiveDeadlineMs =
-        typeof updatedAtMs === 'number' && Number.isFinite(updatedAtMs)
-          ? updatedAtMs + TURN_DURATION_MS
-          : room.turnDeadlineMs;
-      const msLeft = effectiveDeadlineMs - getEstimatedServerNowMs();
-
       if (!isAuto) {
-        const now = Date.now();
-        lastLocalRollAtRef.current = now;
-        diceLandingAtRef.current = now + 460;
+        beginLocalRoll(rolled, 460);
         triggerHaptic(14);
         playDiceSound(soundEnabledRef.current);
-        startDiceRollAnim(460);
       }
 
       try {
-        if (!isAuto && msLeft > 3500) {
-          const ok = await commitHumanDiceRoll({
-            room,
-            rolled,
-            resolvePlayerName: resolveMemberName,
-          });
-          if (!ok) {
-            setSyncRetryGen((g) => g + 1);
-          }
-        } else {
-          const res = await commitDiceRollTransaction({
-            roomCode: expectedRoomCode,
-            expectedTurnColor,
-            expectedTurnDeadlineMs,
-            isAuto,
-            rolled,
-            resolvePlayerName: resolveMemberName,
-          });
-          if (!res.committed) {
-            setSyncRetryGen((g) => g + 1);
-          }
+        const res = await commitDiceRollTransaction({
+          roomCode: expectedRoomCode,
+          expectedTurnColor,
+          expectedTurnDeadlineMs,
+          expectedDiceValue: room.diceValue,
+          expectedConsecutiveSixes: room.consecutiveSixes,
+          isAuto,
+          rolled,
+          resolvePlayerName: resolveMemberName,
+        });
+        if (!res.committed) {
+          setLocalDiceValue(null);
+          triggerResync();
         }
       } catch (err) {
-        setIsRollingAnim(false);
+        stopDiceAnim();
+        setLocalDiceValue(null);
+        lastFailedTurnRef.current = { type: 'roll', isAuto };
+        setHasTurnRetry(true);
         setActionError(
           formatFirestoreErrorMessage(
             err,
@@ -956,7 +446,10 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       isRollingAnim,
       isAnimatingMove,
       resolveMemberName,
-      startDiceRollAnim,
+      beginLocalRoll,
+      stopDiceAnim,
+      setLocalDiceValue,
+      triggerResync,
     ]
   );
 
@@ -966,7 +459,8 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       room.tokens,
       room.turnColor,
       room.diceValue,
-      room.captures
+      room.captures,
+      room.seats
     );
     if (autoTokenId !== null) {
       void handleSelectToken(autoTokenId, true);
@@ -986,21 +480,38 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     if (turnWriteInFlightRef.current) return;
     turnWriteInFlightRef.current = true;
     setIsTurnSubmitting(true);
+    setActionError(null);
+    lastFailedTurnRef.current = null;
+    setHasTurnRetry(false);
     try {
       const res = await commitRecoverStuckTurnTransaction({
         roomCode: room.roomCode,
         expectedTurnColor: room.turnColor,
       });
       if (!res.recovered) {
-        setSyncRetryGen((g) => g + 1);
+        triggerResync();
       }
     } catch (err) {
+      lastFailedTurnRef.current = { type: 'recover' };
+      setHasTurnRetry(true);
       setActionError(formatFirestoreErrorMessage(err, 'Unable to recover turn.'));
     } finally {
       turnWriteInFlightRef.current = false;
       setIsTurnSubmitting(false);
     }
-  }, [room]);
+  }, [room, triggerResync]);
+
+  const handleRetryTurnAction = useCallback(() => {
+    const failed = lastFailedTurnRef.current;
+    if (!failed || turnWriteInFlightRef.current) return;
+    if (failed.type === 'roll') {
+      void handleRollDice(failed.isAuto);
+    } else if (failed.type === 'move') {
+      void handleSelectToken(failed.tokenId, failed.isAuto);
+    } else {
+      void handleRecoverStuckTurn();
+    }
+  }, [handleRollDice, handleSelectToken, handleRecoverStuckTurn]);
 
   // Spacebar shortcut to roll on your turn
   useEffect(() => {
@@ -1123,12 +634,14 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     if (!room || !isHost) return;
     setBusy(true);
     setActionError(null);
+    lastFailedLobbyRef.current = null;
+    setHasLobbyRetry(false);
     try {
       await startOrRematchRoom(room, isRematch);
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : 'Unable to start match.'
-      );
+      lastFailedLobbyRef.current = { type: isRematch ? 'rematch' : 'start' };
+      setHasLobbyRetry(true);
+      setActionError(formatFirestoreErrorMessage(err, 'Unable to start match.'));
     } finally {
       setBusy(false);
     }
@@ -1138,6 +651,8 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     if (!room || !isHost || targetUid === currentUser.uid) return;
     setBusy(true);
     setActionError(null);
+    lastFailedLobbyRef.current = null;
+    setHasLobbyRetry(false);
     try {
       await kickOrLeaveRoom(
         room,
@@ -1146,8 +661,40 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         true
       );
     } catch (err) {
+      lastFailedLobbyRef.current = { type: 'kick', targetUid };
+      setHasLobbyRetry(true);
+      setActionError(formatFirestoreErrorMessage(err, 'Could not remove player.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSelectSeatColor = async (targetColor: PlayerColor) => {
+    if (!room || room.roundState !== 'lobby' || busy) return;
+    const currentOccupant = room.seats[targetColor];
+    if (currentOccupant === currentUser.uid) return;
+    if (currentOccupant) {
+      setActionError(`${COLOR_LABELS[targetColor]} is already selected by another player.`);
+      return;
+    }
+
+    triggerHaptic(10);
+    setBusy(true);
+    setActionError(null);
+    lastFailedLobbyRef.current = null;
+    setHasLobbyRetry(false);
+    try {
+      await claimSeatColorTransaction({
+        roomCode: room.roomCode,
+        uid: currentUser.uid,
+        playerName: currentUser.displayName,
+        targetColor,
+      });
+    } catch (err) {
+      lastFailedLobbyRef.current = { type: 'seat', color: targetColor };
+      setHasLobbyRetry(true);
       setActionError(
-        err instanceof Error ? err.message : 'Could not remove player.'
+        formatFirestoreErrorMessage(err, `Could not select ${COLOR_LABELS[targetColor]}.`)
       );
     } finally {
       setBusy(false);
@@ -1162,6 +709,8 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     }
     setBusy(true);
     setActionError(null);
+    lastFailedLobbyRef.current = null;
+    setHasLobbyRetry(false);
     try {
       if (isHost) {
         await closeLudoRoom(room.roomCode);
@@ -1176,9 +725,9 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       setActiveRoomCode(null);
       onExitRoom();
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : 'Failed to leave room.'
-      );
+      lastFailedLobbyRef.current = { type: 'leave' };
+      setHasLobbyRetry(true);
+      setActionError(formatFirestoreErrorMessage(err, 'Failed to leave room.'));
       setBusy(false);
     }
   };
@@ -1187,26 +736,53 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     if (!room || !isHost || room.roundState !== 'active') return;
     setBusy(true);
     setActionError(null);
+    lastFailedLobbyRef.current = null;
+    setHasLobbyRetry(false);
     try {
-      const finalPlacements = computeFinalPlacements(
-        room.seats,
-        room.tokens,
-        room.captures,
-        room.placements
-      );
       await commitEndGameTransaction({
         roomCode: room.roomCode,
-        placements: finalPlacements,
+        actorUid: currentUser.uid,
         endedByName: currentUser.displayName,
       });
       setShowEndGameConfirm(false);
     } catch (err) {
+      lastFailedLobbyRef.current = { type: 'end' };
+      setHasLobbyRetry(true);
+      setActionError(formatFirestoreErrorMessage(err, 'Failed to end game.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBackToLobby = async () => {
+    if (!room || !isHost || room.roundState !== 'round_over') return;
+    setBusy(true);
+    setActionError(null);
+    lastFailedLobbyRef.current = null;
+    setHasLobbyRetry(false);
+    try {
+      await returnRoomToLobby(room);
+    } catch (err) {
+      lastFailedLobbyRef.current = { type: 'lobby' };
+      setHasLobbyRetry(true);
       setActionError(
-        formatFirestoreErrorMessage(err, 'Failed to end game.')
+        formatFirestoreErrorMessage(err, 'Unable to return to lobby.')
       );
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleRetryLobbyAction = () => {
+    const failed = lastFailedLobbyRef.current;
+    if (!failed || busy) return;
+    if (failed.type === 'start') void handleStartOrRematch(false);
+    else if (failed.type === 'rematch') void handleStartOrRematch(true);
+    else if (failed.type === 'lobby') void handleBackToLobby();
+    else if (failed.type === 'seat') void handleSelectSeatColor(failed.color);
+    else if (failed.type === 'kick') void handleKick(failed.targetUid);
+    else if (failed.type === 'leave') void handleLeaveOrClose();
+    else if (failed.type === 'end') void handleEndGame();
   };
 
   const handleSendReaction = async (text: string) => {
@@ -1222,7 +798,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       );
     } catch (err) {
       setActionError(
-        err instanceof Error ? err.message : 'Failed to send reaction.'
+        formatFirestoreErrorMessage(err, 'Failed to send reaction.')
       );
     }
   };
@@ -1277,6 +853,119 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     setCustomEmojiInput('');
   };
 
+  // Keep latest modal/room state accessible to Android Back (popstate) handler
+  const backStateRef = useRef({
+    showProfileModal,
+    profileBusy,
+    showEmojiPicker,
+    kickTarget,
+    showEndGameConfirm,
+    showLeaveConfirm,
+    busy,
+    roomNotice,
+    roundState: room?.roundState ?? null,
+  });
+  backStateRef.current = {
+    showProfileModal,
+    profileBusy,
+    showEmojiPicker,
+    kickTarget,
+    showEndGameConfirm,
+    showLeaveConfirm,
+    busy,
+    roomNotice,
+    roundState: room?.roundState ?? null,
+  };
+
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    const handleBack = (): 'stay' | 'exit' => {
+      const s = backStateRef.current;
+      if (s.showProfileModal) {
+        if (!s.profileBusy) setShowProfileModal(false);
+        return 'stay';
+      }
+      if (s.showEmojiPicker) {
+        setShowEmojiPicker(false);
+        setEmojiPickerError(null);
+        return 'stay';
+      }
+      if (s.kickTarget) {
+        if (!s.busy) setKickTarget(null);
+        return 'stay';
+      }
+      if (s.showEndGameConfirm) {
+        if (!s.busy) setShowEndGameConfirm(false);
+        return 'stay';
+      }
+      if (s.showLeaveConfirm) {
+        if (!s.busy) setShowLeaveConfirm(false);
+        return 'stay';
+      }
+      if (s.roomNotice) {
+        setActiveRoomCode(null);
+        return 'exit';
+      }
+      if (s.roundState === 'lobby' || s.roundState === 'active') {
+        setShowLeaveConfirm(true);
+        return 'stay';
+      }
+      return 'exit';
+    };
+    onRegisterBackHandler(handleBack);
+    return () => {
+      onRegisterBackHandler(null);
+    };
+  }, [onRegisterBackHandler]);
+
+  // Prevent phone screen from sleeping while a match is actively in progress
+  const isMatchActive = room?.roundState === 'active';
+  useEffect(() => {
+    if (!isMatchActive || typeof navigator === 'undefined') return;
+    type WakeLockLike = { release: () => Promise<void> };
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<WakeLockLike> };
+    };
+    if (!nav.wakeLock) return;
+
+    let cancelled = false;
+    let sentinel: WakeLockLike | null = null;
+
+    const acquire = async () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      try {
+        const next = await nav.wakeLock!.request('screen');
+        if (cancelled) {
+          void next.release().catch(() => {});
+          return;
+        }
+        sentinel = next;
+      } catch {
+        // Ignore denied/unsupported wake lock (e.g. battery saver)
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && !sentinel) {
+        void acquire();
+      } else if (document.visibilityState !== 'visible') {
+        sentinel = null;
+      }
+    };
+
+    void acquire();
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+        sentinel = null;
+      }
+    };
+  }, [isMatchActive]);
+
   // Closed / Removed / Missing Room Notice
   if (roomNotice) {
     return (
@@ -1315,6 +1004,60 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     );
   }
 
+  const kickConfirmDialog =
+    kickTarget && isHost && room.memberUids.includes(kickTarget.uid) ? (
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+        onClick={() => !busy && setKickTarget(null)}
+      >
+        <div
+          className="animate-ludo-modal-in w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+              <UserX className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Kick {kickTarget.name}?
+              </h2>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                {room.roundState === 'active'
+                  ? `Remove ${kickTarget.name} from Room ${room.roomCode}? Their coins will be removed and they cannot rejoin this match.`
+                  : `Remove ${kickTarget.name} from Room ${room.roomCode}?`}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2.5 pt-1">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setKickTarget(null)}
+              className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                const targetUid = kickTarget.uid;
+                setKickTarget(null);
+                void handleKick(targetUid);
+              }}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+            >
+              Yes, Kick
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : null;
+
   // LOBBY SCREEN (Create Ludo -> Room Code, Copy, WhatsApp, 2-4 Players, Kick, Host Start)
   if (room.roundState === 'lobby') {
     return (
@@ -1341,8 +1084,9 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={onExitRoom}
-                className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap"
+                disabled={busy}
+                onClick={() => setShowLeaveConfirm(true)}
+                className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
               >
                 <ArrowLeft className="w-4 h-4" />
                 <span>Home</span>
@@ -1405,47 +1149,84 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
             )}
           </div>
 
-          {/* Seated Players List */}
+          {/* Seated Players & Color Selection */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
               <span className="inline-flex items-center gap-1.5">
                 <Users className="w-4 h-4" />
-                Players Seated
+                Choose Your Color
               </span>
-              {room.memberUids.length === 2 && (
-                <span>Opposite Corners (Red vs Yellow)</span>
-              )}
+              <span>
+                {myColor
+                  ? `Your color: ${COLOR_LABELS[myColor]} · Tap an open color`
+                  : 'Tap an open color'}
+              </span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {PLAYER_ORDER.map((color) => {
                 const uid = room.seats[color];
                 const theme = COLOR_THEMES[color];
+                const isMe = uid === currentUser.uid;
                 const playerName = uid ? getPlayerName(uid, color) : null;
+                const playerAvatar = uid ? getPlayerAvatar(uid) : '';
                 const initial = (playerName?.[0] || COLOR_LABELS[color][0]).toUpperCase();
+
+                if (!uid) {
+                  return (
+                    <button
+                      key={color}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleSelectSeatColor(color)}
+                      aria-label={`Choose ${COLOR_LABELS[color]} color`}
+                      className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 hover:border-slate-400 dark:hover:border-slate-500 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 active:scale-[0.99] p-3.5 min-h-[68px] flex items-center justify-between gap-3 text-left transition-all cursor-pointer disabled:opacity-50"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className={`w-10 h-10 rounded-xl ${theme.bg} text-white flex items-center justify-center font-bold text-sm shrink-0 opacity-90`}
+                        >
+                          {COLOR_LABELS[color][0]}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {COLOR_LABELS[color]}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            Available · Tap to choose
+                          </div>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                }
 
                 return (
                   <div
                     key={color}
-                    className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 ${
-                      uid
-                        ? `${theme.border} ${theme.softBg}`
-                        : 'border-dashed border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/50'
-                    }`}
+                    aria-disabled="true"
+                    className={`rounded-xl border p-3.5 min-h-[68px] flex items-center justify-between gap-3 ${
+                      theme.border
+                    } ${theme.softBg} ${isMe ? 'ring-2 ring-slate-900/20 dark:ring-white/25' : ''}`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <div
-                        className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 ${
-                          uid
-                            ? `${theme.bg} text-white`
-                            : 'bg-slate-200 dark:bg-slate-800 text-slate-400'
-                        }`}
-                      >
-                        {uid ? initial : '—'}
-                      </div>
+                      {playerAvatar ? (
+                        <img
+                          src={playerAvatar}
+                          alt={playerName || COLOR_LABELS[color]}
+                          className={`w-10 h-10 rounded-xl object-cover border-2 ${theme.border} shrink-0`}
+                        />
+                      ) : (
+                        <div
+                          className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 ${theme.bg} text-white`}
+                        >
+                          {initial}
+                        </div>
+                      )}
                       <div className="min-w-0">
                         <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                          {uid ? playerName : 'Open Seat'}
+                          {playerName}
+                          {isMe ? ' (You)' : ''}
                         </div>
                         <div className="text-xs text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
                           <span className={`w-2 h-2 rounded-full ${theme.bg}`} />
@@ -1455,18 +1236,30 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                               · Host
                             </span>
                           )}
+                          {uid === room.hostUid &&
+                            presenceTick >= 0 &&
+                            isHostUidOffline(uid) && (
+                              <span className="text-amber-600 dark:text-amber-400">
+                                · Offline
+                              </span>
+                            )}
+                          {!isMe && (
+                            <span className="text-slate-500 dark:text-slate-400">
+                              · Taken
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
 
-                    {isHost && uid && uid !== currentUser.uid && (
+                    {isHost && !isMe && (
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => handleKick(uid)}
+                        onClick={() => setKickTarget({ uid, name: playerName || COLOR_LABELS[color] })}
                         title="Remove player"
                         aria-label={`Kick ${playerName}`}
-                        className="min-h-[38px] px-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-medium inline-flex items-center gap-1 shrink-0"
+                        className="min-h-[38px] px-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
                       >
                         <UserX className="w-3.5 h-3.5" />
                         <span>Kick</span>
@@ -1479,9 +1272,20 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           </div>
 
           {actionError && (
-            <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
-              {actionError}
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                {actionError}
+              </p>
+              {hasLobbyRetry && !busy && (
+                <button
+                  type="button"
+                  onClick={handleRetryLobbyAction}
+                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
           )}
 
           {/* Host Start / Guest Wait + Leave */}
@@ -1535,11 +1339,64 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
             <ul className="space-y-1">
               <li>• Roll 6 to exit your yard; 3 consecutive 6s forfeit your turn.</li>
               <li>• 🔒 Home Gate: Capture at least 1 opponent token before entering your Home lane.</li>
-              <li>• 2 players sit in opposite corners (Red &amp; Yellow).</li>
+              <li>• Choose any open corner color in the lobby before the match starts.</li>
               <li>• Exact roll required to enter center Home; 25s turn timer with auto-move.</li>
             </ul>
           </div>
         </section>
+
+        {showLeaveConfirm && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+            onClick={() => !busy && setShowLeaveConfirm(false)}
+          >
+            <div
+              className="animate-ludo-modal-in w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                  <LogOut className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                    {isHost ? 'Close Lobby & Go Home?' : 'Leave Lobby & Go Home?'}
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {isHost
+                      ? `Going home will close Room ${room.roomCode} for everyone.`
+                      : `Leaving Room ${room.roomCode} will free your color seat for other players.`}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setShowLeaveConfirm(false)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+                >
+                  Stay in Room
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setShowLeaveConfirm(false);
+                    void handleLeaveOrClose();
+                  }}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                >
+                  {isHost ? 'Close Room' : 'Leave Room'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {kickConfirmDialog}
       </div>
     );
   }
@@ -1547,6 +1404,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   const currentTurnColor = room.turnColor;
   const currentTurnUid = room.seats[currentTurnColor];
   const currentTurnName = getPlayerName(currentTurnUid, currentTurnColor);
+  const currentTurnAvatar = getPlayerAvatar(currentTurnUid);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -1803,6 +1661,8 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           room={room}
           currentTurnColor={currentTurnColor}
           currentTurnName={currentTurnName}
+          currentTurnAvatar={currentTurnAvatar}
+          displayDiceValue={localDiceValue ?? room.diceValue}
           isMyTurn={isMyTurn}
           isHost={isHost}
           myColor={myColor}
@@ -1818,6 +1678,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           onAutoRoll={handleAutoRoll}
           onAutoMove={handleAutoMove}
           onRecoverStuckTurn={handleRecoverStuckTurn}
+          onRetryAction={hasTurnRetry ? handleRetryTurnAction : undefined}
         />
 
         {/* Quick Emoji Reactions */}
@@ -1970,6 +1831,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           {activeSeatColors.map((color) => {
             const uid = room.seats[color]!;
             const name = getPlayerName(uid, color);
+            const avatar = getPlayerAvatar(uid);
             const theme = COLOR_THEMES[color];
             const finishedCount = (room.tokens[color] ?? []).filter(
               (p) => p === 56
@@ -1988,13 +1850,21 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                     : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
                 }`}
               >
-                {/* Left: Color Badge + Name & Colour below */}
+                {/* Left: Color Badge / Avatar + Name & Colour below */}
                 <div className="flex items-center gap-2 min-w-0">
-                  <div
-                    className={`w-7 h-7 rounded-lg ${theme.bg} text-white text-[11px] font-bold flex items-center justify-center shrink-0`}
-                  >
-                    {(name[0] || 'P').toUpperCase()}
-                  </div>
+                  {avatar ? (
+                    <img
+                      src={avatar}
+                      alt={name}
+                      className={`w-7 h-7 rounded-lg object-cover border ${theme.border} shrink-0`}
+                    />
+                  ) : (
+                    <div
+                      className={`w-7 h-7 rounded-lg ${theme.bg} text-white text-[11px] font-bold flex items-center justify-center shrink-0`}
+                    >
+                      {(name[0] || 'P').toUpperCase()}
+                    </div>
+                  )}
                   <div className="min-w-0 leading-tight">
                     <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
                       {name}
@@ -2032,7 +1902,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => handleKick(uid)}
+                      onClick={() => setKickTarget({ uid, name })}
                       title={`Kick ${name}`}
                       aria-label={`Kick ${name}`}
                       className="w-7 h-7 flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 shrink-0"
@@ -2181,20 +2051,60 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               })}
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 pt-1">
+            {actionError && (
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                  {actionError}
+                </p>
+                {hasLobbyRetry && !busy && (
+                  <button
+                    type="button"
+                    onClick={handleRetryLobbyAction}
+                    className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
+
+            {isHost && room.memberUids.length < 2 && (
+              <p className="text-center text-xs font-medium text-amber-700 dark:text-amber-400">
+                Other players left — return to lobby to invite new players.
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
               {isHost ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => handleStartOrRematch(true)}
-                  className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap"
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  <span>Rematch</span>
-                </button>
+                <>
+                  {room.memberUids.length >= 2 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleStartOrRematch(true)}
+                      className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      <span>Rematch</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleBackToLobby}
+                    className={`min-h-[48px] px-4 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                      room.memberUids.length < 2
+                        ? 'flex-1 bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 text-white'
+                        : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Users className="w-4 h-4" />
+                    <span>Back to Lobby</span>
+                  </button>
+                </>
               ) : (
                 <div className="flex-1 text-center text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Waiting for host to start a rematch...
+                  Waiting for host to rematch or return to lobby...
                 </div>
               )}
 
@@ -2202,7 +2112,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                 type="button"
                 disabled={busy}
                 onClick={handleLeaveOrClose}
-                className="min-h-[48px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                className="min-h-[48px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
               >
                 {isHost ? 'Close Room' : 'Leave'}
               </button>
@@ -2264,6 +2174,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           </div>
         </div>
       )}
+      {kickConfirmDialog}
 
       {/* Confirmation Popup when Host Ends Active Match Early */}
       {showEndGameConfirm && isHost && room.roundState === 'active' && (
@@ -2341,7 +2252,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                 setShowProfileModal(false);
               } catch (err) {
                 setProfileError(
-                  err instanceof Error ? err.message : 'Unable to save profile.'
+                  formatFirestoreErrorMessage(err, 'Unable to save profile.')
                 );
               } finally {
                 setProfileBusy(false);
@@ -2463,7 +2374,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                 disabled={profileBusy || !draftName.trim()}
                 className="min-h-[40px] px-4 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
               >
-                {profileBusy ? 'Saving...' : 'Save Profile'}
+                {profileBusy ? 'Saving...' : profileError ? 'Retry' : 'Save Profile'}
               </button>
             </div>
           </form>

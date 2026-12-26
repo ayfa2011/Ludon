@@ -153,6 +153,42 @@ export function assignOppositeCornerSeats(
   return seats;
 }
 
+export function assignNextOpenSeat(
+  existingSeats: Record<PlayerColor, string | null>,
+  newUid: string
+): Record<PlayerColor, string | null> {
+  const nextSeats: Record<PlayerColor, string | null> = {
+    red: existingSeats.red ?? null,
+    green: existingSeats.green ?? null,
+    yellow: existingSeats.yellow ?? null,
+    blue: existingSeats.blue ?? null,
+  };
+  if (PLAYER_ORDER.some((c) => nextSeats[c] === newUid)) {
+    return nextSeats;
+  }
+
+  const occupied = PLAYER_ORDER.filter((c) => Boolean(nextSeats[c]));
+  if (occupied.length === 1) {
+    const oppositeCorner: Record<PlayerColor, PlayerColor> = {
+      red: 'yellow',
+      yellow: 'red',
+      green: 'blue',
+      blue: 'green',
+    };
+    const preferred = oppositeCorner[occupied[0]];
+    if (!nextSeats[preferred]) {
+      nextSeats[preferred] = newUid;
+      return nextSeats;
+    }
+  }
+
+  const firstOpen = PLAYER_ORDER.find((c) => !nextSeats[c]);
+  if (firstOpen) {
+    nextSeats[firstOpen] = newUid;
+  }
+  return nextSeats;
+}
+
 /**
  * Progress encoding:
  * -1       = In yard
@@ -295,7 +331,8 @@ export function pickBestMoveTokenId(
   tokens: Record<PlayerColor, number[]>,
   color: PlayerColor,
   dice: number,
-  captures: Record<PlayerColor, number>
+  captures: Record<PlayerColor, number>,
+  seats?: Record<PlayerColor, string | null>
 ): number | null {
   const legal = getLegalTokenIds(tokens, color, dice, captures[color] ?? 0);
   if (legal.length === 0) return null;
@@ -321,6 +358,7 @@ export function pickBestMoveTokenId(
       const hitsOpponent = PLAYER_ORDER.some(
         (other) =>
           other !== color &&
+          (!seats || Boolean(seats[other])) &&
           (tokens[other] ?? []).some(
             (opProg) =>
               isOuterTrackProgress(opProg) &&
@@ -421,7 +459,7 @@ export function resolveLudoMove(params: {
     const targetTrack = getOuterTrackIndex(color, nextProgress)!;
     if (!SAFE_TRACK_INDICES.has(targetTrack)) {
       for (const other of PLAYER_ORDER) {
-        if (other === color) continue;
+        if (other === color || !seats[other]) continue;
         for (let j = 0; j < nextTokens[other].length; j++) {
           const opProg = nextTokens[other][j];
           if (
@@ -449,14 +487,13 @@ export function resolveLudoMove(params: {
     nextPlacements.push(color);
   }
 
-  const activeSeatColors = PLAYER_ORDER.filter((c) => Boolean(seats[c]));
+  const unfinishedSeatColors = PLAYER_ORDER.filter(
+    (c) => Boolean(seats[c]) && !nextPlacements.includes(c)
+  );
   let nextRoundState: 'active' | 'round_over' = 'active';
-  if (
-    activeSeatColors.length >= 2 &&
-    nextPlacements.length >= activeSeatColors.length - 1
-  ) {
-    for (const c of activeSeatColors) {
-      if (!nextPlacements.includes(c)) nextPlacements.push(c);
+  if (unfinishedSeatColors.length <= 1) {
+    for (const c of unfinishedSeatColors) {
+      nextPlacements.push(c);
     }
     nextRoundState = 'round_over';
   }
