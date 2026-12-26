@@ -5,10 +5,12 @@ import {
   Dices,
   ExternalLink,
   Moon,
+  RefreshCw,
   RotateCcw,
   Settings,
   Sun,
   Users,
+  X,
 } from 'lucide-react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
@@ -34,8 +36,17 @@ import {
   saveUserProfile,
   setActiveRoomCode,
   syncMemberProfileInRoom,
+  WriteTimeoutError,
 } from './services/roomService';
 import { LudoRoomDoc, ThemeMode, UserProfile } from './types';
+import {
+  applySafePwaUpdate,
+  dismissPwaUpdateError,
+  PwaUpdateState,
+  setPwaMatchActive,
+  subscribePwaUpdate,
+} from './utils/pwaUpdate';
+import { switchRoomSafely } from './utils/roomSwitch';
 
 type AppTab = 'online' | 'settings';
 
@@ -97,6 +108,12 @@ function LudoLinkShell() {
   const [lobbyError, setLobbyError] = useState<string | null>(null);
   const [lobbyBusy, setLobbyBusy] = useState<'create' | 'join' | null>(null);
   const [lastLobbyAction, setLastLobbyAction] = useState<'create' | 'join' | null>(null);
+  const [pwaUpdate, setPwaUpdate] = useState<PwaUpdateState>({
+    updateAvailable: false,
+    isUpdating: false,
+    error: null,
+    isMatchActive: false,
+  });
 
   const joinInputRef = useRef<HTMLInputElement | null>(null);
   const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
@@ -104,6 +121,9 @@ function LudoLinkShell() {
   const guestBootAttemptedRef = useRef(false);
   const pendingInviteRef = useRef<string | null>(pendingInvite);
   const hasConfirmedProfileRef = useRef(false);
+  const lastSavedProfileSigRef = useRef<string>('');
+  const lobbyBusyRef = useRef(false);
+  const pendingCreateCodeRef = useRef<string | null>(null);
   const roomBackHandlerRef = useRef<(() => 'stay' | 'exit') | null>(null);
   const guardPushedRef = useRef(false);
   const ignoreNextPopRef = useRef(false);
@@ -111,6 +131,12 @@ function LudoLinkShell() {
   const activeRoomCodeRef = useRef<string | null>(activeRoomCode);
   const showJoinFormRef = useRef(showJoinForm);
   const joinCodeInputRef = useRef(joinCodeInput);
+
+  useEffect(() => subscribePwaUpdate(setPwaUpdate), []);
+
+  const handleMatchActiveChange = useCallback((active: boolean) => {
+    setPwaMatchActive(active);
+  }, []);
 
   useEffect(() => {
     pendingInviteRef.current = pendingInvite;
@@ -201,13 +227,19 @@ function LudoLinkShell() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const formatJoinError = (err: unknown, fallback: string): string => {
+  const formatJoinError = (
+    err: unknown,
+    fallback: string,
+    action: 'create' | 'join' = 'join'
+  ): string => {
     if (!(err instanceof Error) || !err.message) return fallback;
     try {
       const parsed = JSON.parse(err.message) as { error?: string };
       if (parsed && typeof parsed.error === 'string') {
         if (parsed.error.toLowerCase().includes('permission')) {
-          return 'Unable to join right now (permission check failed). Please ask the host to confirm the room is still in the lobby.';
+          return action === 'create'
+            ? 'Unable to create room right now (permission check failed). Please tap Retry.'
+            : 'Unable to join right now (permission check failed). Please ask the host to confirm the room is still in the lobby.';
         }
         return parsed.error;
       }
@@ -291,6 +323,7 @@ function LudoLinkShell() {
           .then((remote) => {
             if (remote) {
               hasConfirmedProfileRef.current = true;
+              lastSavedProfileSigRef.current = `${remote.uid}:${remote.displayName}:${remote.avatarData}`;
               setProfile(remote);
             }
           })
@@ -313,6 +346,7 @@ function LudoLinkShell() {
 
       if (remote) {
         hasConfirmedProfileRef.current = true;
+        lastSavedProfileSigRef.current = `${remote.uid}:${remote.displayName}:${remote.avatarData}`;
         setProfile(remote);
         setNeedsInviteProfileSetup(false);
         setAuthLoading(false);
@@ -338,9 +372,13 @@ function LudoLinkShell() {
           setNeedsInviteProfileSetup(true);
         } else {
           // Non-blocking background creation so startup spinner never hangs
-          void saveUserProfile(starter).catch(() => {
-            // Will retry cleanly when user edits profile or creates/joins a room
-          });
+          void saveUserProfile(starter)
+            .then(() => {
+              lastSavedProfileSigRef.current = `${starter.uid}:${starter.displayName}:${starter.avatarData}`;
+            })
+            .catch(() => {
+              // Will retry cleanly when user edits profile or creates/joins a room
+            });
         }
       } else {
         // Fetch failed on a device without cache; show UI without overwriting server data
@@ -360,16 +398,32 @@ function LudoLinkShell() {
 
     const runAutoFlow = async () => {
       if (pendingInvite) {
+        if (lobbyBusyRef.current) return;
+        lobbyBusyRef.current = true;
         setLobbyBusy('join');
         setLobbyError(null);
+        const savedRoom = getActiveRoomCode();
+        const normalizedInvite = pendingInvite.trim().toUpperCase();
         try {
-          const joined = await joinLudoRoom(pendingInvite, profile);
+          const joined = await switchRoomSafely({
+            oldRoomCode: savedRoom,
+            targetRoomCode: normalizedInvite,
+            profile,
+            enterNewRoom: () => joinLudoRoom(pendingInvite, profile),
+            leaveOldRoom: (oldCode, prof, newCode) =>
+              leaveExistingRoomBeforeSwitch(oldCode, prof, newCode),
+            setActiveRoomCode,
+          });
           setRoomCodeState(joined);
           setRejoinCandidate(joined);
           setActiveTab('online');
         } catch (err) {
+          if (savedRoom) {
+            setRejoinCandidate(savedRoom);
+          }
           setLobbyError(formatJoinError(err, 'Unable to join invited room.'));
         } finally {
+          lobbyBusyRef.current = false;
           setLobbyBusy(null);
           setPendingInvite(null);
           try {
@@ -408,7 +462,7 @@ function LudoLinkShell() {
 
   const handleQuickInviteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!authUser || !pendingInvite) return;
+    if (!authUser || !pendingInvite || lobbyBusyRef.current) return;
     const targetRoom = pendingInvite;
     const clean = quickName.trim().slice(0, 40) || 'Player';
     const nextProfile: UserProfile = {
@@ -416,16 +470,26 @@ function LudoLinkShell() {
       displayName: clean,
       avatarData: quickAvatar,
     };
+    lobbyBusyRef.current = true;
     setLobbyBusy('join');
     setLobbyError(null);
     autoAttemptedRef.current = true;
     try {
-      await saveUserProfile(nextProfile);
-      if (rejoinCandidate && rejoinCandidate !== targetRoom.trim().toUpperCase()) {
-        await leaveExistingRoomBeforeSwitch(rejoinCandidate, nextProfile);
-        setRejoinCandidate(null);
+      const sig = `${nextProfile.uid}:${nextProfile.displayName}:${nextProfile.avatarData}`;
+      if (lastSavedProfileSigRef.current !== sig) {
+        await saveUserProfile(nextProfile);
+        lastSavedProfileSigRef.current = sig;
       }
-      const joined = await joinLudoRoom(targetRoom, nextProfile);
+      const oldRoom = rejoinCandidate || getActiveRoomCode();
+      const joined = await switchRoomSafely({
+        oldRoomCode: oldRoom,
+        targetRoomCode: targetRoom.trim().toUpperCase(),
+        profile: nextProfile,
+        enterNewRoom: () => joinLudoRoom(targetRoom, nextProfile),
+        leaveOldRoom: (oldCode, prof, newCode) =>
+          leaveExistingRoomBeforeSwitch(oldCode, prof, newCode),
+        setActiveRoomCode,
+      });
       setProfile(nextProfile);
       setNeedsInviteProfileSetup(false);
       setRoomCodeState(joined);
@@ -444,6 +508,7 @@ function LudoLinkShell() {
         formatJoinError(err, 'Unable to save profile and join room.')
       );
     } finally {
+      lobbyBusyRef.current = false;
       setLobbyBusy(null);
     }
   };
@@ -489,6 +554,7 @@ function LudoLinkShell() {
     async (next: UserProfile) => {
       await saveUserProfile(next);
       hasConfirmedProfileRef.current = true;
+      lastSavedProfileSigRef.current = `${next.uid}:${next.displayName}:${next.avatarData}`;
       setProfile(next);
       if (activeRoomCode) {
         await syncMemberProfileInRoom(activeRoomCode, next);
@@ -498,49 +564,79 @@ function LudoLinkShell() {
   );
 
   const handleCreateLudo = async () => {
-    if (!profile || lobbyBusy) return;
+    if (!profile || lobbyBusy || lobbyBusyRef.current) return;
+    lobbyBusyRef.current = true;
     setLobbyBusy('create');
     setLobbyError(null);
     setLastLobbyAction(null);
     try {
-      if (hasConfirmedProfileRef.current) {
+      const profileSig = `${profile.uid}:${profile.displayName}:${profile.avatarData}`;
+      if (
+        hasConfirmedProfileRef.current &&
+        lastSavedProfileSigRef.current !== profileSig
+      ) {
         await saveUserProfile(profile);
+        lastSavedProfileSigRef.current = profileSig;
       }
-      if (rejoinCandidate) {
-        await leaveExistingRoomBeforeSwitch(rejoinCandidate, profile);
-        setRejoinCandidate(null);
-      }
-      const code = await createLudoRoom(profile);
+      const oldRoom = activeRoomCode || rejoinCandidate || getActiveRoomCode();
+      const code = await switchRoomSafely({
+        oldRoomCode: oldRoom,
+        targetRoomCode: pendingCreateCodeRef.current,
+        profile,
+        enterNewRoom: () =>
+          createLudoRoom(profile, pendingCreateCodeRef.current ?? undefined),
+        leaveOldRoom: (oldCode, prof, newCode) =>
+          leaveExistingRoomBeforeSwitch(oldCode, prof, newCode),
+        setActiveRoomCode,
+      });
+      pendingCreateCodeRef.current = null;
       setRoomCodeState(code);
       setRejoinCandidate(code);
       setActiveTab('online');
     } catch (err) {
+      if (err instanceof WriteTimeoutError && err.roomCode) {
+        pendingCreateCodeRef.current = err.roomCode;
+      }
       setLastLobbyAction('create');
       setLobbyError(
-        formatJoinError(err, 'Could not create Ludo room.')
+        formatJoinError(err, 'Could not create Ludo room.', 'create')
       );
     } finally {
+      lobbyBusyRef.current = false;
       setLobbyBusy(null);
     }
   };
 
   const runJoinLudo = async () => {
-    if (!profile || lobbyBusy) return;
+    if (!profile || lobbyBusy || lobbyBusyRef.current) return;
+    lobbyBusyRef.current = true;
+    pendingCreateCodeRef.current = null;
     setLobbyBusy('join');
     setLobbyError(null);
     setLastLobbyAction(null);
     try {
-      if (hasConfirmedProfileRef.current) {
+      const profileSig = `${profile.uid}:${profile.displayName}:${profile.avatarData}`;
+      if (
+        hasConfirmedProfileRef.current &&
+        lastSavedProfileSigRef.current !== profileSig
+      ) {
         await saveUserProfile(profile);
+        lastSavedProfileSigRef.current = profileSig;
       }
       const normalizedTarget = joinCodeInput.trim().toUpperCase();
-      if (rejoinCandidate && rejoinCandidate !== normalizedTarget) {
-        await leaveExistingRoomBeforeSwitch(rejoinCandidate, profile);
-        setRejoinCandidate(null);
-      }
-      const code = await joinLudoRoom(joinCodeInput, profile);
+      const oldRoom = activeRoomCode || rejoinCandidate || getActiveRoomCode();
+      const code = await switchRoomSafely({
+        oldRoomCode: oldRoom,
+        targetRoomCode: normalizedTarget,
+        profile,
+        enterNewRoom: () => joinLudoRoom(joinCodeInput, profile),
+        leaveOldRoom: (oldCode, prof, newCode) =>
+          leaveExistingRoomBeforeSwitch(oldCode, prof, newCode),
+        setActiveRoomCode,
+      });
       setRoomCodeState(code);
       setRejoinCandidate(code);
+      setShowJoinForm(false);
       setJoinCodeInput('');
       setActiveTab('online');
     } catch (err) {
@@ -549,6 +645,7 @@ function LudoLinkShell() {
         formatJoinError(err, 'Could not join that room ID.')
       );
     } finally {
+      lobbyBusyRef.current = false;
       setLobbyBusy(null);
     }
   };
@@ -1080,6 +1177,7 @@ function LudoLinkShell() {
                       setRejoinCandidate(getActiveRoomCode());
                     }}
                     onRegisterBackHandler={registerRoomBackHandler}
+                    onMatchActiveChange={handleMatchActiveChange}
                   />
                 </Suspense>
               </div>
@@ -1130,6 +1228,55 @@ function LudoLinkShell() {
           })}
         </div>
       </nav>
+
+      {(pwaUpdate.updateAvailable || pwaUpdate.error) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 lg:bottom-6 right-4 z-50 max-w-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md px-3.5 py-2.5 shadow-lg flex items-center gap-2.5 text-xs"
+        >
+          <RefreshCw
+            className={`w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400 ${
+              pwaUpdate.isUpdating ? 'animate-spin' : ''
+            }`}
+          />
+          <div className="min-w-0 flex-1">
+            {pwaUpdate.error ? (
+              <span className="text-rose-600 dark:text-rose-400 font-medium">
+                {pwaUpdate.error}
+              </span>
+            ) : pwaUpdate.isMatchActive ? (
+              <span className="text-slate-700 dark:text-slate-200 font-medium">
+                Update ready — apply after match finishes
+              </span>
+            ) : (
+              <span className="text-slate-700 dark:text-slate-200 font-medium">
+                New version ready
+              </span>
+            )}
+          </div>
+          {!pwaUpdate.isMatchActive && pwaUpdate.updateAvailable && !pwaUpdate.error && (
+            <button
+              type="button"
+              disabled={pwaUpdate.isUpdating}
+              onClick={() => void applySafePwaUpdate()}
+              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold whitespace-nowrap cursor-pointer"
+            >
+              {pwaUpdate.isUpdating ? 'Updating...' : 'Update'}
+            </button>
+          )}
+          {pwaUpdate.error && (
+            <button
+              type="button"
+              onClick={dismissPwaUpdateError}
+              aria-label="Dismiss update message"
+              className="p-1 rounded-md text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
 
       <OfflineIndicator />
     </div>

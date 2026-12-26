@@ -12,8 +12,13 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { LudoRoomDoc, PlayerColor, UserProfile } from '../types';
+import {
+  calibrateServerClockOffset,
+  getEstimatedServerNowMs,
+  isServerClockCalibrated,
+} from '../utils/clockSync';
 import {
   assignNextOpenSeat,
   assignOppositeCornerSeats,
@@ -25,11 +30,18 @@ import {
   PLAYER_ORDER,
   resolveLudoMove,
 } from '../utils/ludoEngine';
+import { evaluateStartOrRematchTransition } from '../utils/roomTransitions';
+
+export {
+  calibrateServerClockOffset,
+  getEstimatedServerNowMs,
+  isServerClockCalibrated,
+};
 
 export const TURN_DURATION_MS = 25000;
 export const WRITE_TIMEOUT_MS = 8000;
 export const PRESENCE_HEARTBEAT_MS = 20000;
-export const HOST_OFFLINE_THRESHOLD_MS = 45000;
+export const HOST_OFFLINE_THRESHOLD_MS = 180000;
 export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
 export const CLOSED_ROOM_TTL_MS = 2 * 60 * 60 * 1000;
 export const REACTION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -39,9 +51,11 @@ function buildExpiresAt(ttlMs: number): Timestamp {
 }
 
 export class WriteTimeoutError extends Error {
-  constructor(message = 'Slow network — timed out. Tap Retry.') {
+  roomCode?: string;
+  constructor(message = 'Slow network — timed out. Tap Retry.', roomCode?: string) {
     super(message);
     this.name = 'WriteTimeoutError';
+    this.roomCode = roomCode;
   }
 }
 
@@ -63,34 +77,102 @@ export function withWriteTimeout<T>(
   });
 }
 
-let serverClockOffsetMs = 0;
-let serverClockCalibrated = false;
-
-export function calibrateServerClockOffset(
-  serverTimeMs: number,
-  localReferenceMs = Date.now()
-) {
-  if (!Number.isFinite(serverTimeMs) || serverTimeMs <= 0) return;
-  const nextOffset = serverTimeMs - localReferenceMs;
-  if (!serverClockCalibrated) {
-    serverClockOffsetMs = nextOffset;
-    serverClockCalibrated = true;
-    return;
+function isPermissionDeniedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = 'code' in error ? String((error as { code?: unknown }).code) : '';
+  if (code.includes('permission-denied')) return true;
+  if (error instanceof Error) {
+    const lower = error.message.toLowerCase();
+    return (
+      lower.includes('permission-denied') ||
+      lower.includes('missing or insufficient permissions')
+    );
   }
-  // Smooth small jitter, snap on noticeable device clock drift
-  if (Math.abs(nextOffset - serverClockOffsetMs) > 2500) {
-    serverClockOffsetMs = nextOffset;
-  } else {
-    serverClockOffsetMs = serverClockOffsetMs * 0.6 + nextOffset * 0.4;
-  }
+  return false;
 }
 
-export function getEstimatedServerNowMs(): number {
-  return Date.now() + serverClockOffsetMs;
+export async function syncServerClockFromServer(
+  uid?: string,
+  fallbackProfile?: UserProfile
+): Promise<boolean> {
+  const targetUid = uid || auth.currentUser?.uid;
+  if (!targetUid) return false;
+  const userRef = doc(db, 'users', targetUid);
+  try {
+    const existingSnap = await withWriteTimeout(getDocFromServer(userRef), 4000);
+    let sourceProfile: UserProfile | null = null;
+    if (existingSnap.exists()) {
+      const data = existingSnap.data() as {
+        uid?: string;
+        displayName?: string;
+        avatarData?: string;
+      };
+      sourceProfile = {
+        uid: targetUid,
+        displayName: sanitizeName(data.displayName || 'Player'),
+        avatarData: sanitizeAvatar(data.avatarData),
+      };
+    } else if (fallbackProfile && fallbackProfile.uid === targetUid) {
+      sourceProfile = {
+        uid: targetUid,
+        displayName: sanitizeName(fallbackProfile.displayName),
+        avatarData: sanitizeAvatar(fallbackProfile.avatarData),
+      };
+    } else {
+      const cached = getSavedProfileCache(targetUid);
+      if (cached) {
+        sourceProfile = {
+          uid: targetUid,
+          displayName: sanitizeName(cached.displayName),
+          avatarData: sanitizeAvatar(cached.avatarData),
+        };
+      }
+    }
+
+    if (!sourceProfile) return false;
+
+    const t0 = Date.now();
+    await withWriteTimeout(
+      setDoc(userRef, {
+        uid: sourceProfile.uid,
+        displayName: sourceProfile.displayName,
+        avatarData: sourceProfile.avatarData,
+        updatedAt: serverTimestamp(),
+      }),
+      4000
+    );
+    const freshSnap = await withWriteTimeout(getDocFromServer(userRef), 4000);
+    const t1 = Date.now();
+    const freshData = freshSnap.data() as {
+      updatedAt?: { toMillis?: () => number } | null;
+    } | undefined;
+    const serverMs = freshData?.updatedAt?.toMillis?.();
+    if (typeof serverMs === 'number' && Number.isFinite(serverMs) && serverMs > 0) {
+      calibrateServerClockOffset(serverMs, Math.round((t0 + t1) / 2));
+      return true;
+    }
+  } catch {
+    // Offline or auth unavailable
+  }
+  return false;
 }
 
-export function isServerClockCalibrated(): boolean {
-  return serverClockCalibrated;
+async function withClockDriftRetry<T>(
+  uid: string | undefined,
+  fallbackProfile: UserProfile | undefined,
+  op: () => Promise<T>
+): Promise<T> {
+  try {
+    return await op();
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      const calibrated = await syncServerClockFromServer(uid, fallbackProfile);
+      if (calibrated) {
+        return await op();
+      }
+    }
+    throw error;
+  }
 }
 
 export function formatFirestoreErrorMessage(
@@ -274,64 +356,115 @@ function emptyCaptures(): Record<PlayerColor, number> {
   return { red: 0, green: 0, yellow: 0, blue: 0 };
 }
 
-export async function createLudoRoom(profile: UserProfile): Promise<string> {
+export async function createLudoRoom(
+  profile: UserProfile,
+  preferredRoomCode?: string
+): Promise<string> {
   const cleanName = sanitizeName(profile.displayName);
   const cleanAvatar = sanitizeAvatar(profile.avatarData);
+  const normalizedPreferred = preferredRoomCode?.trim().toUpperCase();
+  const usePreferred =
+    normalizedPreferred && /^[A-Z0-9]{6}$/.test(normalizedPreferred)
+      ? normalizedPreferred
+      : null;
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    const roomCode = generateRoomCode();
+    const roomCode = attempt === 0 && usePreferred ? usePreferred : generateRoomCode();
     const roomRef = doc(db, 'rooms', roomCode);
     let existingSnap;
     try {
-      existingSnap = await withWriteTimeout(getDoc(roomRef));
+      existingSnap = await withWriteTimeout(
+        attempt === 0 && usePreferred ? getDocFromServer(roomRef) : getDoc(roomRef)
+      );
     } catch (error) {
-      if (error instanceof WriteTimeoutError) throw error;
+      if (error instanceof WriteTimeoutError) {
+        throw new WriteTimeoutError(error.message, roomCode);
+      }
       handleFirestoreError(error, OperationType.GET, `rooms/${roomCode}`);
     }
-    if (existingSnap.exists()) continue;
-
-    const batch = writeBatch(db);
-    batch.set(roomRef, {
-      roomCode,
-      hostUid: profile.uid,
-      status: 'open',
-      roundState: 'lobby',
-      roundNumber: 1,
-      memberUids: [profile.uid],
-      seats: assignOppositeCornerSeats([profile.uid]),
-      tokens: emptyTokens(),
-      captures: emptyCaptures(),
-      placements: [],
-      turnColor: 'red',
-      diceValue: 6,
-      awaitingMove: false,
-      consecutiveSixes: 0,
-      turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
-      lastEvent: `${cleanName} created room ${roomCode}`.slice(0, 140),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      expiresAt: buildExpiresAt(ROOM_TTL_MS),
-    });
-
-    batch.set(doc(db, 'rooms', roomCode, 'members', profile.uid), {
-      uid: profile.uid,
-      displayName: cleanName,
-      avatarData: cleanAvatar,
-      joinedAt: serverTimestamp(),
-    });
-
-    batch.set(doc(db, 'rooms', roomCode, 'presence', profile.uid), {
-      uid: profile.uid,
-      online: true,
-      lastSeenAt: serverTimestamp(),
-    });
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as LudoRoomDoc;
+      // If a previous create timed out locally but committed on the server, reuse it!
+      if (
+        attempt === 0 &&
+        usePreferred &&
+        existingData.hostUid === profile.uid &&
+        existingData.status === 'open' &&
+        existingData.memberUids.includes(profile.uid)
+      ) {
+        setActiveRoomCode(roomCode);
+        return roomCode;
+      }
+      continue;
+    }
 
     try {
-      await withWriteTimeout(batch.commit());
+      await withClockDriftRetry(profile.uid, profile, () => {
+        const batch = writeBatch(db);
+        batch.set(roomRef, {
+          roomCode,
+          hostUid: profile.uid,
+          status: 'open',
+          roundState: 'lobby',
+          roundNumber: 1,
+          memberUids: [profile.uid],
+          seats: assignOppositeCornerSeats([profile.uid]),
+          tokens: emptyTokens(),
+          captures: emptyCaptures(),
+          placements: [],
+          turnColor: 'red',
+          diceValue: 6,
+          awaitingMove: false,
+          consecutiveSixes: 0,
+          turnDeadlineMs: Math.round(
+            getEstimatedServerNowMs() + TURN_DURATION_MS
+          ),
+          lastEvent: `${cleanName} created room ${roomCode}`.slice(0, 140),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          expiresAt: buildExpiresAt(ROOM_TTL_MS),
+        });
+
+        batch.set(doc(db, 'rooms', roomCode, 'members', profile.uid), {
+          uid: profile.uid,
+          displayName: cleanName,
+          avatarData: cleanAvatar,
+          joinedAt: serverTimestamp(),
+          expiresAt: buildExpiresAt(ROOM_TTL_MS),
+        });
+
+        batch.set(doc(db, 'rooms', roomCode, 'presence', profile.uid), {
+          uid: profile.uid,
+          online: true,
+          lastSeenAt: serverTimestamp(),
+          expiresAt: buildExpiresAt(ROOM_TTL_MS),
+        });
+
+        return withWriteTimeout(batch.commit());
+      });
       setActiveRoomCode(roomCode);
       return roomCode;
     } catch (error) {
-      if (error instanceof WriteTimeoutError) throw error;
+      if (error instanceof WriteTimeoutError) {
+        // Verify if the background batch actually finished before surfacing timeout
+        try {
+          const checkSnap = await withWriteTimeout(getDocFromServer(roomRef), 4000);
+          if (checkSnap.exists()) {
+            const data = checkSnap.data() as LudoRoomDoc;
+            if (
+              data.hostUid === profile.uid &&
+              data.status === 'open' &&
+              data.memberUids.includes(profile.uid)
+            ) {
+              setActiveRoomCode(roomCode);
+              return roomCode;
+            }
+          }
+        } catch {
+          // Still offline/unreachable — keep the exact same roomCode for Retry
+        }
+        throw new WriteTimeoutError(error.message, roomCode);
+      }
       handleFirestoreError(error, OperationType.CREATE, `rooms/${roomCode}`);
     }
   }
@@ -354,88 +487,115 @@ export async function joinLudoRoom(
   const cleanAvatar = sanitizeAvatar(profile.avatarData);
 
   try {
-    await withWriteTimeout(runTransaction(db, async (tx) => {
-      const snap = await tx.get(roomRef);
-      if (!snap.exists()) {
-        throw new Error(`Room "${roomCode}" was not found.`);
-      }
+    await withClockDriftRetry(profile.uid, profile, () =>
+      withWriteTimeout(
+        runTransaction(db, async (tx) => {
+          const snap = await tx.get(roomRef);
+          if (!snap.exists()) {
+            throw new Error(`Room "${roomCode}" was not found.`);
+          }
 
-      const room = snap.data() as LudoRoomDoc;
-      if (room.status === 'closed') {
-        throw new Error(`Room "${roomCode}" has been closed by the host.`);
-      }
+          const room = snap.data() as LudoRoomDoc;
+          if (room.status === 'closed') {
+            throw new Error(`Room "${roomCode}" has been closed by the host.`);
+          }
 
-      const memberRef = doc(db, 'rooms', roomCode, 'members', profile.uid);
-      const presenceRef = doc(db, 'rooms', roomCode, 'presence', profile.uid);
-      const memberSnap = await tx.get(memberRef);
+          const presenceRef = doc(db, 'rooms', roomCode, 'presence', profile.uid);
+          const memberSnap = await tx.get(memberRef);
+          const ttlExpiresAt = buildExpiresAt(ROOM_TTL_MS);
 
-      if (room.memberUids.includes(profile.uid)) {
-        if (memberSnap.exists()) {
-          tx.update(memberRef, {
-            displayName: cleanName,
-            avatarData: cleanAvatar,
+          if (room.memberUids.includes(profile.uid)) {
+            if (memberSnap.exists()) {
+              tx.update(memberRef, {
+                displayName: cleanName,
+                avatarData: cleanAvatar,
+                expiresAt: ttlExpiresAt,
+              });
+            } else {
+              tx.set(memberRef, {
+                uid: profile.uid,
+                displayName: cleanName,
+                avatarData: cleanAvatar,
+                joinedAt: serverTimestamp(),
+                expiresAt: ttlExpiresAt,
+              });
+            }
+            tx.set(presenceRef, {
+              uid: profile.uid,
+              online: true,
+              lastSeenAt: serverTimestamp(),
+              expiresAt: ttlExpiresAt,
+            });
+            return;
+          }
+
+          if (room.roundState !== 'lobby') {
+            throw new Error(
+              'This match has already started. Ask the host for a new room.'
+            );
+          }
+
+          if (room.memberUids.length >= 4) {
+            throw new Error('This room already has the maximum of 4 players.');
+          }
+
+          const nextMembers = [...room.memberUids, profile.uid];
+          const nextSeats = assignNextOpenSeat(room.seats, profile.uid);
+          const firstSeatColor =
+            PLAYER_ORDER.find((c) => Boolean(nextSeats[c])) ?? 'red';
+
+          tx.update(roomRef, {
+            memberUids: nextMembers,
+            seats: nextSeats,
+            turnColor: firstSeatColor,
+            lastEvent: `${cleanName} joined the room`.slice(0, 140),
+            updatedAt: serverTimestamp(),
           });
-        } else {
-          tx.set(memberRef, {
+
+          if (memberSnap.exists()) {
+            tx.update(memberRef, {
+              displayName: cleanName,
+              avatarData: cleanAvatar,
+              expiresAt: ttlExpiresAt,
+            });
+          } else {
+            tx.set(memberRef, {
+              uid: profile.uid,
+              displayName: cleanName,
+              avatarData: cleanAvatar,
+              joinedAt: serverTimestamp(),
+              expiresAt: ttlExpiresAt,
+            });
+          }
+          tx.set(presenceRef, {
             uid: profile.uid,
-            displayName: cleanName,
-            avatarData: cleanAvatar,
-            joinedAt: serverTimestamp(),
+            online: true,
+            lastSeenAt: serverTimestamp(),
+            expiresAt: ttlExpiresAt,
           });
-        }
-        tx.set(presenceRef, {
-          uid: profile.uid,
-          online: true,
-          lastSeenAt: serverTimestamp(),
-        });
-        return;
-      }
-
-      if (room.roundState !== 'lobby') {
-        throw new Error('This match has already started. Ask the host for a new room.');
-      }
-
-      if (room.memberUids.length >= 4) {
-        throw new Error('This room already has the maximum of 4 players.');
-      }
-
-      const nextMembers = [...room.memberUids, profile.uid];
-      const nextSeats = assignNextOpenSeat(room.seats, profile.uid);
-      const firstSeatColor =
-        PLAYER_ORDER.find((c) => Boolean(nextSeats[c])) ?? 'red';
-
-      tx.update(roomRef, {
-        memberUids: nextMembers,
-        seats: nextSeats,
-        turnColor: firstSeatColor,
-        lastEvent: `${cleanName} joined the room`.slice(0, 140),
-        updatedAt: serverTimestamp(),
-      });
-
-      if (memberSnap.exists()) {
-        tx.update(memberRef, {
-          displayName: cleanName,
-          avatarData: cleanAvatar,
-        });
-      } else {
-        tx.set(memberRef, {
-          uid: profile.uid,
-          displayName: cleanName,
-          avatarData: cleanAvatar,
-          joinedAt: serverTimestamp(),
-        });
-      }
-      tx.set(presenceRef, {
-        uid: profile.uid,
-        online: true,
-        lastSeenAt: serverTimestamp(),
-      });
-    }));
+        })
+      )
+    );
 
     setActiveRoomCode(roomCode);
     return roomCode;
   } catch (error) {
-    if (error instanceof WriteTimeoutError) throw error;
+    if (error instanceof WriteTimeoutError) {
+      // Check if the timed-out join transaction actually committed on the server
+      try {
+        const checkSnap = await withWriteTimeout(getDocFromServer(roomRef), 4000);
+        if (checkSnap.exists()) {
+          const data = checkSnap.data() as LudoRoomDoc;
+          if (data.status === 'open' && data.memberUids.includes(profile.uid)) {
+            setActiveRoomCode(roomCode);
+            return roomCode;
+          }
+        }
+      } catch {
+        // Still unreachable — surface timeout so user can tap Retry
+      }
+      throw new WriteTimeoutError(error.message, roomCode);
+    }
     if (
       error instanceof Error &&
       (error.message.includes('was not found') ||
@@ -452,55 +612,79 @@ export async function joinLudoRoom(
 export async function startOrRematchRoom(
   room: LudoRoomDoc,
   isRematch: boolean
-): Promise<void> {
+): Promise<{ started: boolean; alreadyStarted: boolean }> {
   if (room.memberUids.length < 2) {
     throw new Error('At least 2 players are required to start.');
   }
 
   const roomRef = doc(db, 'rooms', room.roomCode);
   try {
-    await withWriteTimeout(runTransaction(db, async (tx) => {
-      const snap = await tx.get(roomRef);
-      if (!snap.exists()) {
-        throw new Error('Room no longer exists.');
-      }
-      const latest = snap.data() as LudoRoomDoc;
-      if (latest.status === 'closed') {
-        throw new Error('This room has been closed.');
-      }
-      if (latest.memberUids.length < 2) {
-        throw new Error('At least 2 players are required to start.');
-      }
+    return await withWriteTimeout(
+      withClockDriftRetry(room.hostUid, undefined, () =>
+        runTransaction(db, async (tx) => {
+          const snap = await tx.get(roomRef);
+          if (!snap.exists()) {
+            throw new Error('Room no longer exists.');
+          }
+          const latest = snap.data() as LudoRoomDoc;
+          const transition = evaluateStartOrRematchTransition({
+            latestStatus: latest.status,
+            latestRoundState: latest.roundState,
+            latestRoundNumber: latest.roundNumber,
+            memberCount: latest.memberUids.length,
+            expectedRoundNumber: room.roundNumber,
+            isRematch,
+          });
 
-      let seats: Record<PlayerColor, string | null> = {
-        red: latest.seats.red && latest.memberUids.includes(latest.seats.red) ? latest.seats.red : null,
-        green: latest.seats.green && latest.memberUids.includes(latest.seats.green) ? latest.seats.green : null,
-        yellow: latest.seats.yellow && latest.memberUids.includes(latest.seats.yellow) ? latest.seats.yellow : null,
-        blue: latest.seats.blue && latest.memberUids.includes(latest.seats.blue) ? latest.seats.blue : null,
-      };
-      for (const uid of latest.memberUids) {
-        seats = assignNextOpenSeat(seats, uid);
-      }
-      const firstColor = PLAYER_ORDER.find((c) => Boolean(seats[c])) ?? 'red';
+          if (transition.action === 'noop_already_started') {
+            return { started: true, alreadyStarted: true };
+          }
+          if (transition.action === 'reject' || transition.nextRoundNumber === undefined) {
+            throw new Error(transition.reason || 'Unable to start match.');
+          }
 
-      tx.update(roomRef, {
-        roundState: 'active',
-        roundNumber: isRematch ? latest.roundNumber + 1 : latest.roundNumber,
-        seats,
-        tokens: emptyTokens(),
-        captures: emptyCaptures(),
-        placements: [],
-        turnColor: firstColor,
-        diceValue: 6,
-        awaitingMove: false,
-        consecutiveSixes: 0,
-        turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
-        lastEvent: isRematch ? 'Rematch started!' : 'Match started!',
-        updatedAt: serverTimestamp(),
-      });
-    }));
+          let seats: Record<PlayerColor, string | null> = {
+            red: latest.seats.red && latest.memberUids.includes(latest.seats.red) ? latest.seats.red : null,
+            green: latest.seats.green && latest.memberUids.includes(latest.seats.green) ? latest.seats.green : null,
+            yellow: latest.seats.yellow && latest.memberUids.includes(latest.seats.yellow) ? latest.seats.yellow : null,
+            blue: latest.seats.blue && latest.memberUids.includes(latest.seats.blue) ? latest.seats.blue : null,
+          };
+          for (const uid of latest.memberUids) {
+            seats = assignNextOpenSeat(seats, uid);
+          }
+          const firstColor = PLAYER_ORDER.find((c) => Boolean(seats[c])) ?? 'red';
+
+          tx.update(roomRef, {
+            roundState: 'active',
+            roundNumber: transition.nextRoundNumber,
+            seats,
+            tokens: emptyTokens(),
+            captures: emptyCaptures(),
+            placements: [],
+            turnColor: firstColor,
+            diceValue: 6,
+            awaitingMove: false,
+            consecutiveSixes: 0,
+            turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
+            lastEvent: isRematch ? 'Rematch started!' : 'Match started!',
+            expiresAt: buildExpiresAt(ROOM_TTL_MS),
+            updatedAt: serverTimestamp(),
+          });
+          return { started: true, alreadyStarted: false };
+        })
+      )
+    );
   } catch (error) {
     if (error instanceof WriteTimeoutError) throw error;
+    if (
+      error instanceof Error &&
+      (error.message.includes('closed') ||
+        error.message.includes('required to start') ||
+        error.message.includes('Round state') ||
+        error.message.includes('no longer exists'))
+    ) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.roomCode}`);
   }
 }
@@ -509,44 +693,52 @@ export async function returnRoomToLobby(room: LudoRoomDoc): Promise<void> {
   const roomRef = doc(db, 'rooms', room.roomCode);
   try {
     await withWriteTimeout(
-      runTransaction(db, async (tx) => {
-        const snap = await tx.get(roomRef);
-        if (!snap.exists()) {
-          throw new Error('Room no longer exists.');
-        }
-        const latest = snap.data() as LudoRoomDoc;
-        if (latest.status === 'closed') {
-          throw new Error('This room has been closed.');
-        }
-        if (latest.roundState !== 'round_over') return;
+      withClockDriftRetry(room.hostUid, undefined, () =>
+        runTransaction(db, async (tx) => {
+          const snap = await tx.get(roomRef);
+          if (!snap.exists()) {
+            throw new Error('Room no longer exists.');
+          }
+          const latest = snap.data() as LudoRoomDoc;
+          if (latest.status === 'closed') {
+            throw new Error('This room has been closed.');
+          }
+          if (
+            latest.roundState !== 'round_over' ||
+            latest.roundNumber !== room.roundNumber
+          ) {
+            return;
+          }
 
-        let seats: Record<PlayerColor, string | null> = {
-          red: latest.seats.red && latest.memberUids.includes(latest.seats.red) ? latest.seats.red : null,
-          green: latest.seats.green && latest.memberUids.includes(latest.seats.green) ? latest.seats.green : null,
-          yellow: latest.seats.yellow && latest.memberUids.includes(latest.seats.yellow) ? latest.seats.yellow : null,
-          blue: latest.seats.blue && latest.memberUids.includes(latest.seats.blue) ? latest.seats.blue : null,
-        };
-        for (const uid of latest.memberUids) {
-          seats = assignNextOpenSeat(seats, uid);
-        }
-        const firstColor = PLAYER_ORDER.find((c) => Boolean(seats[c])) ?? 'red';
+          let seats: Record<PlayerColor, string | null> = {
+            red: latest.seats.red && latest.memberUids.includes(latest.seats.red) ? latest.seats.red : null,
+            green: latest.seats.green && latest.memberUids.includes(latest.seats.green) ? latest.seats.green : null,
+            yellow: latest.seats.yellow && latest.memberUids.includes(latest.seats.yellow) ? latest.seats.yellow : null,
+            blue: latest.seats.blue && latest.memberUids.includes(latest.seats.blue) ? latest.seats.blue : null,
+          };
+          for (const uid of latest.memberUids) {
+            seats = assignNextOpenSeat(seats, uid);
+          }
+          const firstColor = PLAYER_ORDER.find((c) => Boolean(seats[c])) ?? 'red';
 
-        tx.update(roomRef, {
-          roundState: 'lobby',
-          roundNumber: latest.roundNumber + 1,
-          seats,
-          tokens: emptyTokens(),
-          captures: emptyCaptures(),
-          placements: [],
-          turnColor: firstColor,
-          diceValue: 6,
-          awaitingMove: false,
-          consecutiveSixes: 0,
-          turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
-          lastEvent: 'Returned to lobby — waiting for players',
-          updatedAt: serverTimestamp(),
-        });
-      })
+          tx.update(roomRef, {
+            roundState: 'lobby',
+            roundNumber: latest.roundNumber + 1,
+            seats,
+            tokens: emptyTokens(),
+            captures: emptyCaptures(),
+            placements: [],
+            turnColor: firstColor,
+            diceValue: 6,
+            awaitingMove: false,
+            consecutiveSixes: 0,
+            turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
+            lastEvent: 'Returned to lobby — waiting for players',
+            expiresAt: buildExpiresAt(ROOM_TTL_MS),
+            updatedAt: serverTimestamp(),
+          });
+        })
+      )
     );
   } catch (error) {
     if (error instanceof WriteTimeoutError) throw error;
@@ -1127,14 +1319,16 @@ export async function sendRoomReaction(
   if (!cleanText) return;
   try {
     await withWriteTimeout(
-      addDoc(collection(db, 'rooms', roomCode, 'reactions'), {
-        uid,
-        senderName: sanitizeName(senderName),
-        kind,
-        text: cleanText,
-        createdAt: serverTimestamp(),
-        expiresAt: buildExpiresAt(REACTION_TTL_MS),
-      })
+      withClockDriftRetry(uid, undefined, () =>
+        addDoc(collection(db, 'rooms', roomCode, 'reactions'), {
+          uid,
+          senderName: sanitizeName(senderName),
+          kind,
+          text: cleanText,
+          createdAt: serverTimestamp(),
+          expiresAt: buildExpiresAt(REACTION_TTL_MS),
+        })
+      )
     );
   } catch (error) {
     if (error instanceof WriteTimeoutError) throw error;
@@ -1149,13 +1343,17 @@ export async function sendRoomReaction(
 export async function closeLudoRoom(roomCode: string): Promise<void> {
   try {
     await withWriteTimeout(
-      updateDoc(doc(db, 'rooms', roomCode), {
-        status: 'closed',
-        expiresAt: buildExpiresAt(CLOSED_ROOM_TTL_MS),
-        updatedAt: serverTimestamp(),
-      })
+      withClockDriftRetry(auth.currentUser?.uid, undefined, () =>
+        updateDoc(doc(db, 'rooms', roomCode), {
+          status: 'closed',
+          expiresAt: buildExpiresAt(CLOSED_ROOM_TTL_MS),
+          updatedAt: serverTimestamp(),
+        })
+      )
     );
-    setActiveRoomCode(null);
+    if (getActiveRoomCode() === roomCode) {
+      setActiveRoomCode(null);
+    }
   } catch (error) {
     if (error instanceof WriteTimeoutError) throw error;
     handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomCode}`);
@@ -1168,10 +1366,13 @@ export async function syncMemberProfileInRoom(
 ): Promise<void> {
   try {
     await withWriteTimeout(
-      updateDoc(doc(db, 'rooms', roomCode, 'members', profile.uid), {
-        displayName: sanitizeName(profile.displayName),
-        avatarData: sanitizeAvatar(profile.avatarData),
-      })
+      withClockDriftRetry(profile.uid, profile, () =>
+        updateDoc(doc(db, 'rooms', roomCode, 'members', profile.uid), {
+          displayName: sanitizeName(profile.displayName),
+          avatarData: sanitizeAvatar(profile.avatarData),
+          expiresAt: buildExpiresAt(ROOM_TTL_MS),
+        })
+      )
     );
   } catch {
     // Non-critical if user already left or slow network
@@ -1196,11 +1397,14 @@ export async function writeRoomPresence(
 ): Promise<void> {
   try {
     await withWriteTimeout(
-      setDoc(doc(db, 'rooms', roomCode, 'presence', uid), {
-        uid,
-        online,
-        lastSeenAt: serverTimestamp(),
-      })
+      withClockDriftRetry(uid, undefined, () =>
+        setDoc(doc(db, 'rooms', roomCode, 'presence', uid), {
+          uid,
+          online,
+          lastSeenAt: serverTimestamp(),
+          expiresAt: buildExpiresAt(ROOM_TTL_MS),
+        })
+      )
     );
   } catch {
     // Non-critical heartbeat failure (offline or leaving room)
@@ -1241,10 +1445,15 @@ export async function claimHostTransaction(params: {
             lastSeenAt?: { toMillis?: () => number } | null;
           };
           const lastSeenMs = p.lastSeenAt?.toMillis?.() ?? 0;
-          const isOffline =
-            p.online === false ||
-            (lastSeenMs > 0 && nowMs - lastSeenMs > HOST_OFFLINE_THRESHOLD_MS);
-          if (!isOffline) {
+          const isStale =
+            lastSeenMs > 0 && nowMs - lastSeenMs > HOST_OFFLINE_THRESHOLD_MS;
+          if (!isStale) {
+            return false;
+          }
+        } else {
+          const createdMs =
+            (latest as { createdAt?: { toMillis?: () => number } | null }).createdAt?.toMillis?.() ?? 0;
+          if (createdMs === 0 || nowMs - createdMs <= HOST_OFFLINE_THRESHOLD_MS) {
             return false;
           }
         }
@@ -1266,33 +1475,37 @@ export async function claimHostTransaction(params: {
 
 export async function leaveExistingRoomBeforeSwitch(
   oldRoomCode: string | null,
-  profile: UserProfile
+  profile: UserProfile,
+  nextActiveRoomCode?: string | null
 ): Promise<void> {
-  if (!oldRoomCode) return;
+  const normalizedOld = oldRoomCode?.trim().toUpperCase() || null;
+  const normalizedNext = nextActiveRoomCode?.trim().toUpperCase() || null;
+  if (!normalizedOld || normalizedOld === normalizedNext) return;
+
   try {
-    const snap = await withWriteTimeout(getDoc(doc(db, 'rooms', oldRoomCode)));
-    if (!snap.exists()) {
-      setActiveRoomCode(null);
-      return;
-    }
-    const oldRoom = snap.data() as LudoRoomDoc;
-    if (oldRoom.status !== 'open' || !oldRoom.memberUids.includes(profile.uid)) {
-      setActiveRoomCode(null);
-      return;
-    }
-    if (oldRoom.hostUid === profile.uid) {
-      if (oldRoom.memberUids.length <= 1) {
-        await closeLudoRoom(oldRoom.roomCode);
-      } else {
-        // Mark offline so the next online player auto-inherits host
-        await writeRoomPresence(oldRoom.roomCode, profile.uid, false);
+    const snap = await withWriteTimeout(getDoc(doc(db, 'rooms', normalizedOld)));
+    if (snap.exists()) {
+      const oldRoom = snap.data() as LudoRoomDoc;
+      if (oldRoom.status === 'open' && oldRoom.memberUids.includes(profile.uid)) {
+        if (oldRoom.hostUid === profile.uid) {
+          if (oldRoom.memberUids.length <= 1) {
+            await closeLudoRoom(oldRoom.roomCode);
+          } else {
+            // Mark offline; next player inherits host after the 3-minute grace period
+            await writeRoomPresence(oldRoom.roomCode, profile.uid, false);
+          }
+        } else {
+          await kickOrLeaveRoom(oldRoom, profile.uid, profile.displayName, false);
+        }
       }
-    } else {
-      await kickOrLeaveRoom(oldRoom, profile.uid, profile.displayName, false);
     }
-    setActiveRoomCode(null);
   } catch {
     // Never block creating or joining a new room if old room cleanup fails
-    setActiveRoomCode(null);
+  } finally {
+    if (normalizedNext) {
+      setActiveRoomCode(normalizedNext);
+    } else if (getActiveRoomCode() === normalizedOld) {
+      setActiveRoomCode(null);
+    }
   }
 }

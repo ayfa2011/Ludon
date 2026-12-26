@@ -12,12 +12,14 @@ export interface RoomMember {
   uid: string;
   displayName: string;
   avatarData: string;
+  expiresAt?: { toMillis?: () => number } | null;
 }
 
 export interface RoomPresence {
   uid: string;
   online: boolean;
   lastSeenAt?: { toMillis?: () => number } | null;
+  expiresAt?: { toMillis?: () => number } | null;
 }
 
 export interface RoomReaction {

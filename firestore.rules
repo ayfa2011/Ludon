@@ -36,6 +36,78 @@ service cloud.firestore {
         && m.keys().hasOnly(['red', 'green', 'yellow', 'blue']);
     }
 
+    function isValidTokenValue(v) {
+      return v is int && v >= -1 && v <= 57;
+    }
+
+    function isValidTokenList(list) {
+      return list is list
+        && list.size() == 4
+        && isValidTokenValue(list[0])
+        && isValidTokenValue(list[1])
+        && isValidTokenValue(list[2])
+        && isValidTokenValue(list[3]);
+    }
+
+    function isValidTokensMap(m) {
+      return isValidColorMap4(m)
+        && isValidTokenList(m.red)
+        && isValidTokenList(m.green)
+        && isValidTokenList(m.yellow)
+        && isValidTokenList(m.blue);
+    }
+
+    function isValidCapturesMap(m) {
+      return isValidColorMap4(m)
+        && m.red is int && m.red >= 0
+        && m.green is int && m.green >= 0
+        && m.yellow is int && m.yellow >= 0
+        && m.blue is int && m.blue >= 0;
+    }
+
+    function isValidMemberUidsList(uids) {
+      return uids is list
+        && uids.size() >= 1
+        && uids.size() <= 4
+        && isValidId(uids[0])
+        && (uids.size() <= 1 || (isValidId(uids[1]) && uids[1] != uids[0]))
+        && (uids.size() <= 2 || (isValidId(uids[2]) && uids[2] != uids[0] && uids[2] != uids[1]))
+        && (uids.size() <= 3 || (isValidId(uids[3]) && uids[3] != uids[0] && uids[3] != uids[1] && uids[3] != uids[2]));
+    }
+
+    function isValidSeatUid(val, memberUids) {
+      return val == null || (val is string && val in memberUids);
+    }
+
+    function isValidSeatsMap(m, memberUids) {
+      return isValidColorMap4(m)
+        && isValidSeatUid(m.red, memberUids)
+        && isValidSeatUid(m.green, memberUids)
+        && isValidSeatUid(m.yellow, memberUids)
+        && isValidSeatUid(m.blue, memberUids)
+        && !(m.red != null && (m.red == m.green || m.red == m.yellow || m.red == m.blue))
+        && !(m.green != null && (m.green == m.yellow || m.green == m.blue))
+        && !(m.yellow != null && m.yellow == m.blue);
+    }
+
+    function isValidPlacementsList(p) {
+      return p is list
+        && p.size() <= 4
+        && (p.size() == 0 || p[0] in ['red', 'green', 'yellow', 'blue'])
+        && (p.size() <= 1 || (p[1] in ['red', 'green', 'yellow', 'blue'] && p[1] != p[0]))
+        && (p.size() <= 2 || (p[2] in ['red', 'green', 'yellow', 'blue'] && p[2] != p[0] && p[2] != p[1]))
+        && (p.size() <= 3 || (p[3] in ['red', 'green', 'yellow', 'blue'] && p[3] != p[0] && p[3] != p[1] && p[3] != p[2]));
+    }
+
+    function isValidPlacementExtension(prev, next) {
+      return next.size() >= prev.size()
+        && next.hasAll(prev)
+        && (prev.size() == 0 || next[0] == prev[0])
+        && (prev.size() <= 1 || next[1] == prev[1])
+        && (prev.size() <= 2 || next[2] == prev[2])
+        && (prev.size() <= 3 || next[3] == prev[3]);
+    }
+
     function isValidLudoRoom(data) {
       return data.keys().hasAll([
           'roomCode', 'hostUid', 'status', 'roundState', 'roundNumber',
@@ -54,24 +126,20 @@ service cloud.firestore {
         && isValidId(data.hostUid)
         && data.status in ['open', 'closed']
         && data.roundState in ['lobby', 'active', 'round_over']
-        && data.roundNumber is number
+        && data.roundNumber is int
         && data.roundNumber >= 1
-        && data.memberUids is list
-        && data.memberUids.size() >= 1
-        && data.memberUids.size() <= 4
-        && data.memberUids[0] is string
-        && isValidColorMap4(data.seats)
-        && isValidColorMap4(data.tokens)
-        && isValidColorMap4(data.captures)
-        && data.placements is list
-        && data.placements.size() <= 4
-        && (data.placements.size() == 0 || data.placements[0] is string)
+        && isValidMemberUidsList(data.memberUids)
+        && data.hostUid in data.memberUids
+        && isValidSeatsMap(data.seats, data.memberUids)
+        && isValidTokensMap(data.tokens)
+        && isValidCapturesMap(data.captures)
+        && isValidPlacementsList(data.placements)
         && data.turnColor in ['red', 'green', 'yellow', 'blue']
-        && data.diceValue is number
+        && data.diceValue is int
         && data.diceValue >= 1
         && data.diceValue <= 6
         && data.awaitingMove is bool
-        && data.consecutiveSixes is number
+        && data.consecutiveSixes is int
         && data.consecutiveSixes >= 0
         && data.consecutiveSixes <= 3
         && data.turnDeadlineMs is number
@@ -83,7 +151,8 @@ service cloud.firestore {
 
     function isValidRoomMember(data) {
       return data.keys().hasAll(['uid', 'displayName', 'avatarData', 'joinedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'avatarData', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'avatarData', 'joinedAt', 'expiresAt'])
+        && (!('expiresAt' in data) || data.expiresAt is timestamp)
         && isValidId(data.uid)
         && data.displayName is string
         && data.displayName.size() >= 1
@@ -114,7 +183,8 @@ service cloud.firestore {
 
     function isValidRoomPresence(data) {
       return data.keys().hasAll(['uid', 'online', 'lastSeenAt'])
-        && data.keys().hasOnly(['uid', 'online', 'lastSeenAt'])
+        && data.keys().hasOnly(['uid', 'online', 'lastSeenAt', 'expiresAt'])
+        && (!('expiresAt' in data) || data.expiresAt is timestamp)
         && isValidId(data.uid)
         && data.online is bool
         && data.lastSeenAt is timestamp;
@@ -131,26 +201,313 @@ service cloud.firestore {
         + (isFinishedOrUnseated(seats.blue, tokens.blue) ? 0 : 1);
     }
 
-    function isSingleStepToFinish(prevTokens, nextTokens) {
-      return prevTokens != [56, 56, 56, 56]
-        && nextTokens == [56, 56, 56, 56]
-        && (
-          (prevTokens[0] < 56 && 56 - prevTokens[0] <= 6 && prevTokens[1] == 56 && prevTokens[2] == 56 && prevTokens[3] == 56)
-          || (prevTokens[1] < 56 && 56 - prevTokens[1] <= 6 && prevTokens[0] == 56 && prevTokens[2] == 56 && prevTokens[3] == 56)
-          || (prevTokens[2] < 56 && 56 - prevTokens[2] <= 6 && prevTokens[0] == 56 && prevTokens[1] == 56 && prevTokens[3] == 56)
-          || (prevTokens[3] < 56 && 56 - prevTokens[3] <= 6 && prevTokens[0] == 56 && prevTokens[1] == 56 && prevTokens[2] == 56)
+    function isTurnOwner(data, uid) {
+      return (data.turnColor == 'red' && data.seats.red == uid)
+        || (data.turnColor == 'green' && data.seats.green == uid)
+        || (data.turnColor == 'yellow' && data.seats.yellow == uid)
+        || (data.turnColor == 'blue' && data.seats.blue == uid);
+    }
+
+    function isTurnSeatNull(data) {
+      return (data.turnColor == 'red' && data.seats.red == null)
+        || (data.turnColor == 'green' && data.seats.green == null)
+        || (data.turnColor == 'yellow' && data.seats.yellow == null)
+        || (data.turnColor == 'blue' && data.seats.blue == null);
+    }
+
+    function hasCaptured(captures, color) {
+      return (color == 'red' && captures.red >= 1)
+        || (color == 'green' && captures.green >= 1)
+        || (color == 'yellow' && captures.yellow >= 1)
+        || (color == 'blue' && captures.blue >= 1);
+    }
+
+    function isActivePlayerColor(seats, placements, color) {
+      return seats[color] != null && !(color in placements);
+    }
+
+    function expectedNextActiveColor(seats, placements, currentColor) {
+      return currentColor == 'red'
+        ? (isActivePlayerColor(seats, placements, 'green') ? 'green'
+          : (isActivePlayerColor(seats, placements, 'yellow') ? 'yellow'
+          : (isActivePlayerColor(seats, placements, 'blue') ? 'blue' : 'red')))
+        : (currentColor == 'green'
+          ? (isActivePlayerColor(seats, placements, 'yellow') ? 'yellow'
+            : (isActivePlayerColor(seats, placements, 'blue') ? 'blue'
+            : (isActivePlayerColor(seats, placements, 'red') ? 'red' : 'green')))
+          : (currentColor == 'yellow'
+            ? (isActivePlayerColor(seats, placements, 'blue') ? 'blue'
+              : (isActivePlayerColor(seats, placements, 'red') ? 'red'
+              : (isActivePlayerColor(seats, placements, 'green') ? 'green' : 'yellow')))
+            : (isActivePlayerColor(seats, placements, 'red') ? 'red'
+              : (isActivePlayerColor(seats, placements, 'green') ? 'green'
+              : (isActivePlayerColor(seats, placements, 'yellow') ? 'yellow' : 'blue')))));
+    }
+
+    function isValidSingleTokenStepForDice(prevVal, nextVal, dice, unlockedHome) {
+      return (prevVal == -1 && dice == 6 && nextVal == 0)
+        || (prevVal >= 51 && prevVal <= 55 && prevVal + dice <= 56 && nextVal == prevVal + dice)
+        || (prevVal == 57 && nextVal == (51 + dice) % 52)
+        || (prevVal >= 0 && prevVal <= 50 && (
+          (prevVal + dice <= 50 && nextVal == prevVal + dice)
+          || (prevVal + dice > 50 && unlockedHome && prevVal + dice <= 56 && nextVal == prevVal + dice)
+          || (prevVal + dice > 50 && !unlockedHome && (
+            ((prevVal + dice) % 52 == 51 && nextVal == 57)
+            || ((prevVal + dice) % 52 != 51 && nextVal == (prevVal + dice) % 52)
+          ))
+        ));
+    }
+
+    function hasLegalMoveForToken(val, dice, unlockedHome) {
+      return (val == -1 && dice == 6)
+        || (val >= 0 && val <= 50 && (!unlockedHome || val + dice <= 56))
+        || val == 57
+        || (val >= 51 && val <= 55 && val + dice <= 56);
+    }
+
+    function hasAnyLegalMove(arr, dice, unlockedHome) {
+      return hasLegalMoveForToken(arr[0], dice, unlockedHome)
+        || hasLegalMoveForToken(arr[1], dice, unlockedHome)
+        || hasLegalMoveForToken(arr[2], dice, unlockedHome)
+        || hasLegalMoveForToken(arr[3], dice, unlockedHome);
+    }
+
+    function changedTokenCount(prevArr, nextArr) {
+      return (prevArr[0] != nextArr[0] ? 1 : 0)
+        + (prevArr[1] != nextArr[1] ? 1 : 0)
+        + (prevArr[2] != nextArr[2] ? 1 : 0)
+        + (prevArr[3] != nextArr[3] ? 1 : 0);
+    }
+
+    function isValidTurnColorTokensUpdateForDice(prevArr, nextArr, dice, unlockedHome) {
+      return changedTokenCount(prevArr, nextArr) == 1
+        && (prevArr[0] == nextArr[0] || isValidSingleTokenStepForDice(prevArr[0], nextArr[0], dice, unlockedHome))
+        && (prevArr[1] == nextArr[1] || isValidSingleTokenStepForDice(prevArr[1], nextArr[1], dice, unlockedHome))
+        && (prevArr[2] == nextArr[2] || isValidSingleTokenStepForDice(prevArr[2], nextArr[2], dice, unlockedHome))
+        && (prevArr[3] == nextArr[3] || isValidSingleTokenStepForDice(prevArr[3], nextArr[3], dice, unlockedHome));
+    }
+
+    function getMovedNextProg(prevArr, nextArr) {
+      return prevArr[0] != nextArr[0] ? nextArr[0]
+        : (prevArr[1] != nextArr[1] ? nextArr[1]
+        : (prevArr[2] != nextArr[2] ? nextArr[2] : nextArr[3]));
+    }
+
+    function colorStartOffset(color) {
+      return color == 'red' ? 0 : (color == 'green' ? 13 : (color == 'yellow' ? 26 : 39));
+    }
+
+    function outerTrackIndex(color, prog) {
+      return (prog == 57 || (prog >= 0 && prog <= 50))
+        ? (colorStartOffset(color) + (prog == 57 ? 51 : prog)) % 52
+        : -1;
+    }
+
+    function getUnsafeTargetTrackForIndex(trackIdx) {
+      return trackIdx >= 0 && !(trackIdx in [0, 8, 13, 21, 26, 34, 39, 47])
+        ? trackIdx
+        : -1;
+    }
+
+    function isTokenCapturedByTarget(opColor, prevVal, opSeat, unsafeTarget) {
+      return opSeat != null
+        && unsafeTarget >= 0
+        && outerTrackIndex(opColor, prevVal) == unsafeTarget;
+    }
+
+    function isValidOpponentTokensAfterMove(opColor, prevArr, nextArr, opSeat, unsafeTarget) {
+      return nextArr[0] == (isTokenCapturedByTarget(opColor, prevArr[0], opSeat, unsafeTarget) ? -1 : prevArr[0])
+        && nextArr[1] == (isTokenCapturedByTarget(opColor, prevArr[1], opSeat, unsafeTarget) ? -1 : prevArr[1])
+        && nextArr[2] == (isTokenCapturedByTarget(opColor, prevArr[2], opSeat, unsafeTarget) ? -1 : prevArr[2])
+        && nextArr[3] == (isTokenCapturedByTarget(opColor, prevArr[3], opSeat, unsafeTarget) ? -1 : prevArr[3]);
+    }
+
+    function capturedCountForOpponent(opColor, prevArr, opSeat, unsafeTarget) {
+      return (isTokenCapturedByTarget(opColor, prevArr[0], opSeat, unsafeTarget) ? 1 : 0)
+        + (isTokenCapturedByTarget(opColor, prevArr[1], opSeat, unsafeTarget) ? 1 : 0)
+        + (isTokenCapturedByTarget(opColor, prevArr[2], opSeat, unsafeTarget) ? 1 : 0)
+        + (isTokenCapturedByTarget(opColor, prevArr[3], opSeat, unsafeTarget) ? 1 : 0);
+    }
+
+    function totalCapturesInMove(prev, unsafeTarget) {
+      return (prev.turnColor != 'red' ? capturedCountForOpponent('red', prev.tokens.red, prev.seats.red, unsafeTarget) : 0)
+        + (prev.turnColor != 'green' ? capturedCountForOpponent('green', prev.tokens.green, prev.seats.green, unsafeTarget) : 0)
+        + (prev.turnColor != 'yellow' ? capturedCountForOpponent('yellow', prev.tokens.yellow, prev.seats.yellow, unsafeTarget) : 0)
+        + (prev.turnColor != 'blue' ? capturedCountForOpponent('blue', prev.tokens.blue, prev.seats.blue, unsafeTarget) : 0);
+    }
+
+    function isValidUnsafeCapture(prev, next, unsafeTarget, totalCap) {
+      return (prev.turnColor == 'red' || isValidOpponentTokensAfterMove('red', prev.tokens.red, next.tokens.red, prev.seats.red, unsafeTarget))
+        && (prev.turnColor == 'green' || isValidOpponentTokensAfterMove('green', prev.tokens.green, next.tokens.green, prev.seats.green, unsafeTarget))
+        && (prev.turnColor == 'yellow' || isValidOpponentTokensAfterMove('yellow', prev.tokens.yellow, next.tokens.yellow, prev.seats.yellow, unsafeTarget))
+        && (prev.turnColor == 'blue' || isValidOpponentTokensAfterMove('blue', prev.tokens.blue, next.tokens.blue, prev.seats.blue, unsafeTarget))
+        && (prev.turnColor == 'red' ? next.captures.red == prev.captures.red + totalCap : next.captures.red == prev.captures.red)
+        && (prev.turnColor == 'green' ? next.captures.green == prev.captures.green + totalCap : next.captures.green == prev.captures.green)
+        && (prev.turnColor == 'yellow' ? next.captures.yellow == prev.captures.yellow + totalCap : next.captures.yellow == prev.captures.yellow)
+        && (prev.turnColor == 'blue' ? next.captures.blue == prev.captures.blue + totalCap : next.captures.blue == prev.captures.blue);
+    }
+
+    function isValidOpponentsAndCaptures(prev, next, unsafeTarget, totalCap) {
+      return unsafeTarget < 0
+        ? (
+          next.captures == prev.captures
+          && (prev.turnColor == 'red' || next.tokens.red == prev.tokens.red)
+          && (prev.turnColor == 'green' || next.tokens.green == prev.tokens.green)
+          && (prev.turnColor == 'yellow' || next.tokens.yellow == prev.tokens.yellow)
+          && (prev.turnColor == 'blue' || next.tokens.blue == prev.tokens.blue)
+        )
+        : isValidUnsafeCapture(prev, next, unsafeTarget, totalCap);
+    }
+
+    function isValidMoveOutcome(prev, next, dice, isRollAndMove, movedNextProg, totalCap) {
+      return next.tokens[prev.turnColor] == [56, 56, 56, 56]
+        ? (
+          isValidPlacementExtension(prev.placements, next.placements)
+          && next.placements.size() > prev.placements.size()
+          && next.placements[prev.placements.size()] == prev.turnColor
+          && (
+            (
+              unfinishedSeatCount(next.seats, next.tokens) <= 1
+              && next.roundState == 'round_over'
+              && next.placements.size() == prev.placements.size() + 1 + unfinishedSeatCount(next.seats, next.tokens)
+              && (
+                unfinishedSeatCount(next.seats, next.tokens) == 0
+                || (
+                  isActivePlayerColor(next.seats, prev.placements, next.placements[prev.placements.size() + 1])
+                  && next.placements[prev.placements.size() + 1] != prev.turnColor
+                )
+              )
+            )
+            || (
+              unfinishedSeatCount(next.seats, next.tokens) >= 2
+              && next.roundState == 'active'
+              && next.placements.size() == prev.placements.size() + 1
+            )
+          )
+          && next.turnColor == expectedNextActiveColor(next.seats, next.placements, prev.turnColor)
+          && next.consecutiveSixes == 0
+        )
+        : (
+          next.roundState == 'active'
+          && next.placements == prev.placements
+          && (
+            (dice == 6 || totalCap > 0 || movedNextProg == 56)
+              ? (
+                next.turnColor == prev.turnColor
+                && next.consecutiveSixes == (dice == 6 ? (isRollAndMove ? prev.consecutiveSixes + 1 : prev.consecutiveSixes) : 0)
+              )
+              : (
+                next.turnColor == expectedNextActiveColor(next.seats, next.placements, prev.turnColor)
+                && next.consecutiveSixes == 0
+              )
+          )
         );
     }
 
-    function isValidWinningTurnTransition(prev, next) {
-      return next.placements.hasAll(prev.placements)
-        && unfinishedSeatCount(next.seats, next.tokens) <= 1
-        && (
-          (prev.turnColor == 'red' && isSingleStepToFinish(prev.tokens.red, next.tokens.red) && next.tokens.green == prev.tokens.green && next.tokens.yellow == prev.tokens.yellow && next.tokens.blue == prev.tokens.blue)
-          || (prev.turnColor == 'green' && isSingleStepToFinish(prev.tokens.green, next.tokens.green) && next.tokens.red == prev.tokens.red && next.tokens.yellow == prev.tokens.yellow && next.tokens.blue == prev.tokens.blue)
-          || (prev.turnColor == 'yellow' && isSingleStepToFinish(prev.tokens.yellow, next.tokens.yellow) && next.tokens.red == prev.tokens.red && next.tokens.green == prev.tokens.green && next.tokens.blue == prev.tokens.blue)
-          || (prev.turnColor == 'blue' && isSingleStepToFinish(prev.tokens.blue, next.tokens.blue) && next.tokens.red == prev.tokens.red && next.tokens.green == prev.tokens.green && next.tokens.yellow == prev.tokens.yellow)
+    function isValidMoveWithTarget(prev, next, dice, isRollAndMove, movedNextProg, unsafeTarget, totalCap) {
+      return isValidOpponentsAndCaptures(prev, next, unsafeTarget, totalCap)
+        && isValidMoveOutcome(prev, next, dice, isRollAndMove, movedNextProg, totalCap);
+    }
+
+    function isValidMoveWithUnsafeTarget(prev, next, dice, isRollAndMove, movedNextProg, unsafeTarget) {
+      return isValidMoveWithTarget(
+        prev,
+        next,
+        dice,
+        isRollAndMove,
+        movedNextProg,
+        unsafeTarget,
+        unsafeTarget < 0 ? 0 : totalCapturesInMove(prev, unsafeTarget)
+      );
+    }
+
+    function isValidMoveWithMovedProg(prev, next, dice, isRollAndMove, movedNextProg) {
+      return isValidMoveWithUnsafeTarget(
+        prev,
+        next,
+        dice,
+        isRollAndMove,
+        movedNextProg,
+        getUnsafeTargetTrackForIndex(outerTrackIndex(prev.turnColor, movedNextProg))
+      );
+    }
+
+    function isValidMoveExecution(prev, next, dice, isRollAndMove) {
+      return isValidTurnColorTokensUpdateForDice(
+          prev.tokens[prev.turnColor],
+          next.tokens[prev.turnColor],
+          dice,
+          hasCaptured(prev.captures, prev.turnColor)
+        )
+        && isValidMoveWithMovedProg(
+          prev,
+          next,
+          dice,
+          isRollAndMove,
+          getMovedNextProg(prev.tokens[prev.turnColor], next.tokens[prev.turnColor])
         );
+    }
+
+    function isValidAction3Transition(prev, next) {
+      return (
+        // 3A: Rolled dice and must now choose a token to move
+        (
+          prev.awaitingMove == false
+          && next.awaitingMove == true
+          && next.tokens == prev.tokens
+          && next.captures == prev.captures
+          && next.placements == prev.placements
+          && next.roundState == 'active'
+          && next.turnColor == prev.turnColor
+          && !(next.diceValue == 6 && prev.consecutiveSixes >= 2)
+          && next.consecutiveSixes == (next.diceValue == 6 ? prev.consecutiveSixes + 1 : 0)
+          && hasAnyLegalMove(prev.tokens[prev.turnColor], next.diceValue, hasCaptured(prev.captures, prev.turnColor))
+        )
+        // 3B: Rolled 3rd consecutive 6 (forfeit) OR rolled with zero legal moves
+        || (
+          prev.awaitingMove == false
+          && next.awaitingMove == false
+          && next.tokens == prev.tokens
+          && next.captures == prev.captures
+          && next.placements == prev.placements
+          && next.roundState == 'active'
+          && next.consecutiveSixes == 0
+          && next.turnColor == expectedNextActiveColor(prev.seats, prev.placements, prev.turnColor)
+          && (
+            (next.diceValue == 6 && prev.consecutiveSixes >= 2)
+            || !hasAnyLegalMove(prev.tokens[prev.turnColor], next.diceValue, hasCaptured(prev.captures, prev.turnColor))
+          )
+        )
+        // 3C: Rolled dice + immediate single/auto token move in one atomic write
+        || (
+          prev.awaitingMove == false
+          && next.awaitingMove == false
+          && next.tokens != prev.tokens
+          && !(next.diceValue == 6 && prev.consecutiveSixes >= 2)
+          && isValidMoveExecution(prev, next, next.diceValue, true)
+        )
+        // 3D: Selected token move after dice roll
+        || (
+          prev.awaitingMove == true
+          && next.awaitingMove == false
+          && next.diceValue == prev.diceValue
+          && next.tokens != prev.tokens
+          && isValidMoveExecution(prev, next, prev.diceValue, false)
+        )
+        // 3E: Recover stuck turn when awaitingMove == true with zero legal moves
+        || (
+          prev.awaitingMove == true
+          && next.awaitingMove == false
+          && next.diceValue == prev.diceValue
+          && next.tokens == prev.tokens
+          && next.captures == prev.captures
+          && next.placements == prev.placements
+          && next.roundState == 'active'
+          && next.consecutiveSixes == 0
+          && next.turnColor == expectedNextActiveColor(prev.seats, prev.placements, prev.turnColor)
+          && !hasAnyLegalMove(prev.tokens[prev.turnColor], prev.diceValue, hasCaptured(prev.captures, prev.turnColor))
+        )
+      );
     }
 
     // User Profiles (strictly private to owner)
@@ -199,7 +556,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action 1: New player joins lobby
+          // Action 1: New player joins lobby (existing occupied seats cannot be overwritten)
           (
             incoming().hostUid == existing().hostUid
             && existing().roundState == 'lobby'
@@ -208,33 +565,58 @@ service cloud.firestore {
             && incoming().memberUids.hasAll(existing().memberUids)
             && incoming().memberUids.size() == existing().memberUids.size() + 1
             && request.auth.uid in incoming().memberUids
+            && (existing().seats.red == null || incoming().seats.red == existing().seats.red)
+            && (existing().seats.green == null || incoming().seats.green == existing().seats.green)
+            && (existing().seats.yellow == null || incoming().seats.yellow == existing().seats.yellow)
+            && (existing().seats.blue == null || incoming().seats.blue == existing().seats.blue)
+            && (
+              incoming().seats.red == request.auth.uid
+              || incoming().seats.green == request.auth.uid
+              || incoming().seats.yellow == request.auth.uid
+              || incoming().seats.blue == request.auth.uid
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'seats', 'turnColor', 'lastEvent', 'updatedAt'])
           )
-          // Action 2: Host starts match or triggers rematch
+          // Action 2: Host starts match or triggers rematch (only from lobby or round_over)
           || (
             incoming().hostUid == existing().hostUid
             && request.auth.uid == existing().hostUid
             && existing().memberUids.size() >= 2
+            && (existing().roundState == 'lobby' || existing().roundState == 'round_over')
+            && incoming().roundState == 'active'
+            && incoming().roundNumber >= existing().roundNumber
+            && incoming().roundNumber <= existing().roundNumber + 1
+            && incoming().tokens.red == [-1, -1, -1, -1]
+            && incoming().tokens.green == [-1, -1, -1, -1]
+            && incoming().tokens.yellow == [-1, -1, -1, -1]
+            && incoming().tokens.blue == [-1, -1, -1, -1]
+            && incoming().captures.red == 0
+            && incoming().captures.green == 0
+            && incoming().captures.yellow == 0
+            && incoming().captures.blue == 0
+            && incoming().placements == []
+            && incoming().awaitingMove == false
+            && incoming().consecutiveSixes == 0
+            && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt))
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'roundState', 'roundNumber', 'seats', 'tokens', 'captures',
               'placements', 'turnColor', 'diceValue', 'awaitingMove',
-              'consecutiveSixes', 'turnDeadlineMs', 'lastEvent', 'updatedAt'
+              'consecutiveSixes', 'turnDeadlineMs', 'lastEvent', 'updatedAt', 'expiresAt'
             ])
           )
-          // Action 3: Active member plays turn (roll, move, or auto-move timeout)
-          // Round can only transition to round_over via a legitimate winning move finishing <= 1 remaining player.
+          // Action 3: Active member plays turn (turn owner, or any member after 25s turn expiry)
+          // Enforces exact dice-bound single-token movement, Home Gate, safe-square & capture geometry,
+          // valid awaitingMove/diceValue transitions, and deterministic turnColor/placements/round_over.
           || (
             incoming().hostUid == existing().hostUid
             && request.auth.uid in existing().memberUids
             && existing().roundState == 'active'
             && (
-              incoming().roundState == 'active'
-              || (
-                incoming().roundState == 'round_over'
-                && isValidWinningTurnTransition(existing(), incoming())
-              )
+              isTurnOwner(existing(), request.auth.uid)
+              || isTurnSeatNull(existing())
+              || request.time >= existing().updatedAt + duration.value(25, 's')
             )
-            && incoming().placements.hasAll(existing().placements)
+            && isValidAction3Transition(existing(), incoming())
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'tokens', 'captures', 'placements', 'roundState', 'turnColor',
               'diceValue', 'awaitingMove', 'consecutiveSixes', 'turnDeadlineMs',
@@ -257,6 +639,29 @@ service cloud.firestore {
                 && !(request.auth.uid in incoming().memberUids)
                 && existing().memberUids.hasAll(incoming().memberUids)
                 && incoming().memberUids.size() == existing().memberUids.size() - 1
+              )
+            )
+            && (incoming().seats.red == existing().seats.red || (existing().seats.red != null && !(existing().seats.red in incoming().memberUids) && incoming().seats.red == null))
+            && (incoming().seats.green == existing().seats.green || (existing().seats.green != null && !(existing().seats.green in incoming().memberUids) && incoming().seats.green == null))
+            && (incoming().seats.yellow == existing().seats.yellow || (existing().seats.yellow != null && !(existing().seats.yellow in incoming().memberUids) && incoming().seats.yellow == null))
+            && (incoming().seats.blue == existing().seats.blue || (existing().seats.blue != null && !(existing().seats.blue in incoming().memberUids) && incoming().seats.blue == null))
+            && (
+              (existing().roundState == 'lobby' && incoming().roundState == 'lobby' && incoming().placements == existing().placements)
+              || (existing().roundState == 'round_over' && incoming().roundState == 'round_over' && incoming().placements == existing().placements)
+              || (
+                existing().roundState == 'active'
+                && (
+                  (
+                    unfinishedSeatCount(incoming().seats, incoming().tokens) <= 1
+                    && incoming().roundState == 'round_over'
+                    && isValidPlacementExtension(existing().placements, incoming().placements)
+                  )
+                  || (
+                    unfinishedSeatCount(incoming().seats, incoming().tokens) >= 2
+                    && incoming().roundState == 'active'
+                    && incoming().placements == existing().placements
+                  )
+                )
               )
             )
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -301,13 +706,26 @@ service cloud.firestore {
             && request.auth.uid == existing().hostUid
             && existing().roundState == 'round_over'
             && incoming().roundState == 'lobby'
+            && incoming().roundNumber == existing().roundNumber + 1
+            && incoming().tokens.red == [-1, -1, -1, -1]
+            && incoming().tokens.green == [-1, -1, -1, -1]
+            && incoming().tokens.yellow == [-1, -1, -1, -1]
+            && incoming().tokens.blue == [-1, -1, -1, -1]
+            && incoming().captures.red == 0
+            && incoming().captures.green == 0
+            && incoming().captures.yellow == 0
+            && incoming().captures.blue == 0
+            && incoming().placements == []
+            && incoming().awaitingMove == false
+            && incoming().consecutiveSixes == 0
+            && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt))
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'roundState', 'roundNumber', 'seats', 'tokens', 'captures',
               'placements', 'turnColor', 'diceValue', 'awaitingMove',
-              'consecutiveSixes', 'turnDeadlineMs', 'lastEvent', 'updatedAt'
+              'consecutiveSixes', 'turnDeadlineMs', 'lastEvent', 'updatedAt', 'expiresAt'
             ])
           )
-          // Action 8: Member takes over host role only when current host is offline or stale (> 45s)
+          // Action 8: Member takes over host role only after a 3-minute (180s) grace period
           || (
             request.auth.uid in existing().memberUids
             && request.auth.uid != existing().hostUid
@@ -316,14 +734,11 @@ service cloud.firestore {
             && (
               (
                 exists(/databases/$(database)/documents/rooms/$(roomCode)/presence/$(existing().hostUid))
-                && (
-                  get(/databases/$(database)/documents/rooms/$(roomCode)/presence/$(existing().hostUid)).data.online == false
-                  || get(/databases/$(database)/documents/rooms/$(roomCode)/presence/$(existing().hostUid)).data.lastSeenAt < request.time - duration.value(45, 's')
-                )
+                && get(/databases/$(database)/documents/rooms/$(roomCode)/presence/$(existing().hostUid)).data.lastSeenAt < request.time - duration.value(180, 's')
               )
               || (
                 !exists(/databases/$(database)/documents/rooms/$(roomCode)/presence/$(existing().hostUid))
-                && existing().createdAt < request.time - duration.value(25, 's')
+                && existing().createdAt < request.time - duration.value(180, 's')
               )
             )
           )
@@ -350,7 +765,10 @@ service cloud.firestore {
         allow get, list: if isSignedIn()
           && (
             request.auth.uid == memberUid
-            || request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            || (
+              exists(/databases/$(database)/documents/rooms/$(roomCode))
+              && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            )
           );
 
         allow create: if isSignedIn()
@@ -360,9 +778,16 @@ service cloud.firestore {
           && isValidRoomMember(incoming())
           && incoming().uid == request.auth.uid
           && incoming().joinedAt == request.time
+          && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt))
           && (
-            request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
-            || request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            (
+              exists(/databases/$(database)/documents/rooms/$(roomCode))
+              && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            )
+            || (
+              existsAfter(/databases/$(database)/documents/rooms/$(roomCode))
+              && request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            )
           );
 
         allow update: if isSignedIn()
@@ -372,14 +797,18 @@ service cloud.firestore {
           && isValidRoomMember(incoming())
           && incoming().uid == existing().uid
           && incoming().joinedAt == existing().joinedAt
-          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarData']);
+          && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarData', 'expiresAt']);
 
         allow delete: if isSignedIn()
           && isValidRoomCode(roomCode)
           && isValidId(memberUid)
           && (
             request.auth.uid == memberUid
-            || get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostUid == request.auth.uid
+            || (
+              exists(/databases/$(database)/documents/rooms/$(roomCode))
+              && get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostUid == request.auth.uid
+            )
           );
       }
 
@@ -387,6 +816,7 @@ service cloud.firestore {
       match /reactions/{reactionId} {
         allow get, list: if isSignedIn()
           && isValidRoomCode(roomCode)
+          && exists(/databases/$(database)/documents/rooms/$(roomCode))
           && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids;
 
         allow create: if isSignedIn()
@@ -396,6 +826,7 @@ service cloud.firestore {
           && incoming().uid == request.auth.uid
           && incoming().createdAt == request.time
           && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt))
+          && exists(/databases/$(database)/documents/rooms/$(roomCode))
           && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids;
 
         allow update, delete: if false;
@@ -407,7 +838,10 @@ service cloud.firestore {
           && isValidRoomCode(roomCode)
           && (
             request.auth.uid == memberUid
-            || request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            || (
+              exists(/databases/$(database)/documents/rooms/$(roomCode))
+              && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            )
           );
 
         allow create: if isSignedIn()
@@ -417,9 +851,16 @@ service cloud.firestore {
           && isValidRoomPresence(incoming())
           && incoming().uid == request.auth.uid
           && incoming().lastSeenAt == request.time
+          && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt))
           && (
-            request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
-            || request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            (
+              exists(/databases/$(database)/documents/rooms/$(roomCode))
+              && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            )
+            || (
+              existsAfter(/databases/$(database)/documents/rooms/$(roomCode))
+              && request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids
+            )
           );
 
         allow update: if isSignedIn()
@@ -429,14 +870,24 @@ service cloud.firestore {
           && isValidRoomPresence(incoming())
           && incoming().uid == existing().uid
           && incoming().lastSeenAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['online', 'lastSeenAt']);
+          && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['online', 'lastSeenAt', 'expiresAt']);
 
+        // Protect active member/host presence from unauthorized deletion while seated in an open room
         allow delete: if isSignedIn()
           && isValidRoomCode(roomCode)
           && isValidId(memberUid)
           && (
             request.auth.uid == memberUid
-            || get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostUid == request.auth.uid
+            || (
+              exists(/databases/$(database)/documents/rooms/$(roomCode))
+              && get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostUid == request.auth.uid
+            )
+          )
+          && existsAfter(/databases/$(database)/documents/rooms/$(roomCode))
+          && (
+            !(memberUid in getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids)
+            || getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.status == 'closed'
           );
       }
     }

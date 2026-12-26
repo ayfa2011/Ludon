@@ -55,6 +55,10 @@ import {
   PLAYER_ORDER,
 } from '../utils/ludoEngine';
 import {
+  doesRetryMatchRoomState,
+  TurnRetryPayload,
+} from '../utils/roomTransitions';
+import {
   playDiceSound,
   playTurnStartSound,
   triggerHaptic,
@@ -75,6 +79,7 @@ interface LudoRoomViewProps {
   onUpdateProfile: (next: UserProfile) => Promise<void>;
   onExitRoom: () => void;
   onRegisterBackHandler?: (handler: (() => 'stay' | 'exit') | null) => void;
+  onMatchActiveChange?: (active: boolean) => void;
 }
 
 const DEFAULT_QUICK_EMOJIS = ['👏', '🔥', '😂', '😮', '🎉', '😭'];
@@ -125,6 +130,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   onUpdateProfile,
   onExitRoom,
   onRegisterBackHandler,
+  onMatchActiveChange,
 }) => {
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -144,13 +150,11 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   const [customEmojiInput, setCustomEmojiInput] = useState('');
   const [emojiPickerError, setEmojiPickerError] = useState<string | null>(null);
 
+  const actionBusyRef = useRef<boolean>(false);
   const turnWriteInFlightRef = useRef<boolean>(false);
-  const lastFailedTurnRef = useRef<
-    | { type: 'roll'; isAuto: boolean }
-    | { type: 'move'; tokenId: number; isAuto: boolean }
-    | { type: 'recover' }
-    | null
-  >(null);
+  const lastReactionAtRef = useRef<number>(0);
+  const reactionInFlightRef = useRef<boolean>(false);
+  const lastFailedTurnRef = useRef<TurnRetryPayload | null>(null);
   const lastFailedLobbyRef = useRef<
     | { type: 'start' }
     | { type: 'rematch' }
@@ -165,6 +169,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   const [hasLobbyRetry, setHasLobbyRetry] = useState(false);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
   const membersMapRef = useRef<Record<string, RoomMember>>({});
+  const memberCacheRef = useRef<Record<string, RoomMember>>({});
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
@@ -212,6 +217,11 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     setHasTurnRetry(false);
   }, []);
 
+  const handleResetLobbyRetry = useCallback(() => {
+    lastFailedLobbyRef.current = null;
+    setHasLobbyRetry(false);
+  }, []);
+
   const handleResetActionError = useCallback(() => {
     setActionError(null);
   }, []);
@@ -235,6 +245,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     soundEnabledRef,
     turnWriteInFlightRef,
     onResetTurnRetry: handleResetTurnRetry,
+    onResetLobbyRetry: handleResetLobbyRetry,
     onResetActionError: handleResetActionError,
     onResetDiceAnim: resetDiceAnim,
     onStopDiceAnim: stopDiceAnim,
@@ -245,7 +256,17 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
 
   useEffect(() => {
     membersMapRef.current = membersMap;
+    for (const [uid, member] of Object.entries(membersMap)) {
+      memberCacheRef.current[uid] = member;
+    }
   }, [membersMap]);
+
+  useEffect(() => {
+    onMatchActiveChange?.(room?.roundState === 'active');
+    return () => {
+      onMatchActiveChange?.(false);
+    };
+  }, [room?.roundState, onMatchActiveChange]);
 
   const isHost = room?.hostUid === currentUser.uid;
   const myColor = useMemo(() => {
@@ -304,6 +325,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       if (!uid) return fallbackColor ? COLOR_LABELS[fallbackColor] : 'Player';
       return (
         membersMap[uid]?.displayName ||
+        memberCacheRef.current[uid]?.displayName ||
         (uid === currentUser.uid ? currentUser.displayName : null) ||
         (fallbackColor ? COLOR_LABELS[fallbackColor] : 'Player')
       );
@@ -317,7 +339,9 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       if (uid === currentUser.uid) {
         return currentUser.avatarData || membersMap[uid]?.avatarData || '';
       }
-      return membersMap[uid]?.avatarData || '';
+      return (
+        membersMap[uid]?.avatarData || memberCacheRef.current[uid]?.avatarData || ''
+      );
     },
     [membersMap, currentUser.uid, currentUser.avatarData]
   );
@@ -327,6 +351,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       if (!uid) return fallbackColor ? COLOR_LABELS[fallbackColor] : 'Player';
       return (
         membersMapRef.current[uid]?.displayName ||
+        memberCacheRef.current[uid]?.displayName ||
         (uid === currentUser.uid ? currentUser.displayName : null) ||
         (fallbackColor ? COLOR_LABELS[fallbackColor] : 'Player')
       );
@@ -334,7 +359,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     [currentUser.uid, currentUser.displayName]
   );
 
-  // Execute token move (fast optimistic updateDoc for human taps, atomic transaction near timeout)
+  // Execute token move atomically via transaction
   const handleSelectToken = useCallback(
     async (tokenId: number, isAuto = false) => {
       if (!room || room.roundState !== 'active' || !room.awaitingMove) return;
@@ -354,21 +379,39 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       setActionError(null);
       lastFailedTurnRef.current = null;
       setHasTurnRetry(false);
+
+      const expectedRoomCode = room.roomCode;
+      const expectedRoundNumber = room.roundNumber;
+      const expectedTurnColor = room.turnColor;
+      const expectedDiceValue = room.diceValue;
+      const expectedTurnDeadlineMs = room.turnDeadlineMs;
+
       try {
         const res = await commitTokenMoveTransaction({
-          roomCode: room.roomCode,
-          expectedTurnColor: room.turnColor,
-          expectedDiceValue: room.diceValue,
-          expectedTurnDeadlineMs: room.turnDeadlineMs,
+          roomCode: expectedRoomCode,
+          expectedTurnColor,
+          expectedDiceValue,
+          expectedTurnDeadlineMs,
           tokenId,
           isAuto,
           resolvePlayerName: resolveMemberName,
         });
         if (!res.committed) {
+          lastFailedTurnRef.current = null;
+          setHasTurnRetry(false);
           triggerResync();
         }
       } catch (err) {
-        lastFailedTurnRef.current = { type: 'move', tokenId, isAuto };
+        lastFailedTurnRef.current = {
+          type: 'move',
+          tokenId,
+          isAuto,
+          expectedRoomCode,
+          expectedRoundNumber,
+          expectedTurnColor,
+          expectedDiceValue,
+          expectedTurnDeadlineMs,
+        };
         setHasTurnRetry(true);
         setActionError(formatFirestoreErrorMessage(err, 'Failed to move token.'));
       } finally {
@@ -379,9 +422,9 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     [room, isMyTurn, isAnimatingMove, resolveMemberName, triggerResync]
   );
 
-  // Roll dice (fast optimistic updateDoc for human taps, atomic transaction near timeout)
+  // Roll dice atomically; retries reuse exact rolled dice value and original turn payload
   const handleRollDice = useCallback(
-    async (isAuto = false) => {
+    async (isAuto = false, fixedRolled?: number) => {
       if (!room || room.roundState !== 'active' || room.awaitingMove) {
         return;
       }
@@ -399,9 +442,12 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       setHasTurnRetry(false);
 
       const expectedRoomCode = room.roomCode;
+      const expectedRoundNumber = room.roundNumber;
       const expectedTurnColor = room.turnColor;
       const expectedTurnDeadlineMs = room.turnDeadlineMs;
-      const rolled = Math.floor(Math.random() * 6) + 1;
+      const expectedDiceValue = room.diceValue;
+      const expectedConsecutiveSixes = room.consecutiveSixes;
+      const rolled = fixedRolled ?? Math.floor(Math.random() * 6) + 1;
 
       if (!isAuto) {
         beginLocalRoll(rolled, 460);
@@ -414,20 +460,32 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           roomCode: expectedRoomCode,
           expectedTurnColor,
           expectedTurnDeadlineMs,
-          expectedDiceValue: room.diceValue,
-          expectedConsecutiveSixes: room.consecutiveSixes,
+          expectedDiceValue,
+          expectedConsecutiveSixes,
           isAuto,
           rolled,
           resolvePlayerName: resolveMemberName,
         });
         if (!res.committed) {
+          lastFailedTurnRef.current = null;
+          setHasTurnRetry(false);
           setLocalDiceValue(null);
           triggerResync();
         }
       } catch (err) {
         stopDiceAnim();
         setLocalDiceValue(null);
-        lastFailedTurnRef.current = { type: 'roll', isAuto };
+        lastFailedTurnRef.current = {
+          type: 'roll',
+          isAuto,
+          rolled,
+          expectedRoomCode,
+          expectedRoundNumber,
+          expectedTurnColor,
+          expectedTurnDeadlineMs,
+          expectedDiceValue,
+          expectedConsecutiveSixes,
+        };
         setHasTurnRetry(true);
         setActionError(
           formatFirestoreErrorMessage(
@@ -483,16 +541,28 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     setActionError(null);
     lastFailedTurnRef.current = null;
     setHasTurnRetry(false);
+    const expectedRoomCode = room.roomCode;
+    const expectedRoundNumber = room.roundNumber;
+    const expectedTurnColor = room.turnColor;
+    const expectedTurnDeadlineMs = room.turnDeadlineMs;
     try {
       const res = await commitRecoverStuckTurnTransaction({
-        roomCode: room.roomCode,
-        expectedTurnColor: room.turnColor,
+        roomCode: expectedRoomCode,
+        expectedTurnColor,
       });
       if (!res.recovered) {
+        lastFailedTurnRef.current = null;
+        setHasTurnRetry(false);
         triggerResync();
       }
     } catch (err) {
-      lastFailedTurnRef.current = { type: 'recover' };
+      lastFailedTurnRef.current = {
+        type: 'recover',
+        expectedRoomCode,
+        expectedRoundNumber,
+        expectedTurnColor,
+        expectedTurnDeadlineMs,
+      };
       setHasTurnRetry(true);
       setActionError(formatFirestoreErrorMessage(err, 'Unable to recover turn.'));
     } finally {
@@ -504,14 +574,20 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   const handleRetryTurnAction = useCallback(() => {
     const failed = lastFailedTurnRef.current;
     if (!failed || turnWriteInFlightRef.current) return;
+    if (!doesRetryMatchRoomState(failed, room)) {
+      lastFailedTurnRef.current = null;
+      setHasTurnRetry(false);
+      setActionError(null);
+      return;
+    }
     if (failed.type === 'roll') {
-      void handleRollDice(failed.isAuto);
+      void handleRollDice(failed.isAuto, failed.rolled);
     } else if (failed.type === 'move') {
       void handleSelectToken(failed.tokenId, failed.isAuto);
     } else {
       void handleRecoverStuckTurn();
     }
-  }, [handleRollDice, handleSelectToken, handleRecoverStuckTurn]);
+  }, [room, handleRollDice, handleSelectToken, handleRecoverStuckTurn]);
 
   // Spacebar shortcut to roll on your turn
   useEffect(() => {
@@ -631,7 +707,8 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   };
 
   const handleStartOrRematch = async (isRematch: boolean) => {
-    if (!room || !isHost) return;
+    if (!room || !isHost || actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
     lastFailedLobbyRef.current = null;
@@ -643,12 +720,14 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       setHasLobbyRetry(true);
       setActionError(formatFirestoreErrorMessage(err, 'Unable to start match.'));
     } finally {
+      actionBusyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleKick = async (targetUid: string) => {
-    if (!room || !isHost || targetUid === currentUser.uid) return;
+    if (!room || !isHost || targetUid === currentUser.uid || actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
     lastFailedLobbyRef.current = null;
@@ -665,12 +744,13 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       setHasLobbyRetry(true);
       setActionError(formatFirestoreErrorMessage(err, 'Could not remove player.'));
     } finally {
+      actionBusyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleSelectSeatColor = async (targetColor: PlayerColor) => {
-    if (!room || room.roundState !== 'lobby' || busy) return;
+    if (!room || room.roundState !== 'lobby' || busy || actionBusyRef.current) return;
     const currentOccupant = room.seats[targetColor];
     if (currentOccupant === currentUser.uid) return;
     if (currentOccupant) {
@@ -679,6 +759,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
     }
 
     triggerHaptic(10);
+    actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
     lastFailedLobbyRef.current = null;
@@ -697,16 +778,19 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         formatFirestoreErrorMessage(err, `Could not select ${COLOR_LABELS[targetColor]}.`)
       );
     } finally {
+      actionBusyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleLeaveOrClose = async () => {
+    if (actionBusyRef.current) return;
     if (!room) {
       setActiveRoomCode(null);
       onExitRoom();
       return;
     }
+    actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
     lastFailedLobbyRef.current = null;
@@ -728,12 +812,14 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       lastFailedLobbyRef.current = { type: 'leave' };
       setHasLobbyRetry(true);
       setActionError(formatFirestoreErrorMessage(err, 'Failed to leave room.'));
+      actionBusyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleEndGame = async () => {
-    if (!room || !isHost || room.roundState !== 'active') return;
+    if (!room || !isHost || room.roundState !== 'active' || actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
     lastFailedLobbyRef.current = null;
@@ -750,12 +836,14 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       setHasLobbyRetry(true);
       setActionError(formatFirestoreErrorMessage(err, 'Failed to end game.'));
     } finally {
+      actionBusyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleBackToLobby = async () => {
-    if (!room || !isHost || room.roundState !== 'round_over') return;
+    if (!room || !isHost || room.roundState !== 'round_over' || actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
     lastFailedLobbyRef.current = null;
@@ -769,13 +857,14 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
         formatFirestoreErrorMessage(err, 'Unable to return to lobby.')
       );
     } finally {
+      actionBusyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleRetryLobbyAction = () => {
     const failed = lastFailedLobbyRef.current;
-    if (!failed || busy) return;
+    if (!failed || busy || actionBusyRef.current) return;
     if (failed.type === 'start') void handleStartOrRematch(false);
     else if (failed.type === 'rematch') void handleStartOrRematch(true);
     else if (failed.type === 'lobby') void handleBackToLobby();
@@ -786,7 +875,11 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
   };
 
   const handleSendReaction = async (text: string) => {
-    if (!room || !text.trim()) return;
+    if (!room || !text.trim() || reactionInFlightRef.current) return;
+    const now = Date.now();
+    if (now - lastReactionAtRef.current < 600) return;
+    lastReactionAtRef.current = now;
+    reactionInFlightRef.current = true;
     triggerHaptic(10);
     try {
       await sendRoomReaction(
@@ -800,6 +893,8 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       setActionError(
         formatFirestoreErrorMessage(err, 'Failed to send reaction.')
       );
+    } finally {
+      reactionInFlightRef.current = false;
     }
   };
 
@@ -1492,7 +1587,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                         isHopping
                           ? 'scale-125 -translate-y-[22%] shadow-xl ring-2 ring-white'
                           : isMovable
-                          ? "animate-ludo-token-ready ring-4 ring-slate-900/85 dark:ring-white shadow-lg cursor-pointer active:scale-95 before:content-[''] before:absolute before:-inset-2.5 before:rounded-full"
+                          ? "animate-ludo-token-ready ring-4 ring-slate-900/90 shadow-lg cursor-pointer active:scale-95 before:content-[''] before:absolute before:-inset-1.5 before:rounded-full"
                           : ''
                       }`}
                     >
@@ -1905,9 +2000,9 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                       onClick={() => setKickTarget({ uid, name })}
                       title={`Kick ${name}`}
                       aria-label={`Kick ${name}`}
-                      className="w-7 h-7 flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 shrink-0"
+                      className="min-h-[40px] min-w-[40px] w-10 h-10 flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 shrink-0 cursor-pointer"
                     >
-                      <UserX className="w-3.5 h-3.5" />
+                      <UserX className="w-4 h-4" />
                     </button>
                   )}
                 </div>
@@ -1964,7 +2059,9 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
       {room.roundState === 'round_over' && !isAnimatingMove && room.placements.length > 0 && (() => {
         const winnerColor = room.placements[0];
         const winnerUid = room.seats[winnerColor];
-        const winnerMember = winnerUid ? membersMap[winnerUid] : null;
+        const winnerMember = winnerUid
+          ? membersMap[winnerUid] || memberCacheRef.current[winnerUid]
+          : null;
         const winnerAvatar =
           winnerUid === currentUser.uid
             ? currentUser.avatarData
@@ -2012,7 +2109,9 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
               {room.placements.map((color, idx) => {
                 const uid = room.seats[color];
                 const theme = COLOR_THEMES[color];
-                const member = uid ? membersMap[uid] : null;
+                const member = uid
+                  ? membersMap[uid] || memberCacheRef.current[uid]
+                  : null;
                 const rowAvatar =
                   uid === currentUser.uid ? currentUser.avatarData : member?.avatarData;
                 const name = getPlayerName(uid, color);
@@ -2269,7 +2368,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                 disabled={profileBusy}
                 onClick={() => setShowProfileModal(false)}
                 aria-label="Close profile settings"
-                className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="min-h-[44px] min-w-[44px] w-11 h-11 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>

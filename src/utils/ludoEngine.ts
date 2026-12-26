@@ -407,6 +407,7 @@ export interface MoveResolution {
   extraRoll: boolean;
   nextConsecutiveSixes: number;
   capturedOpponent: PlayerColor | null;
+  capturedCount: number;
   reachedHome: boolean;
   unlockedHomeGate: boolean;
   eventText: string;
@@ -455,6 +456,7 @@ export function resolveLudoMove(params: {
   nextTokens[color][tokenId] = nextProgress;
 
   let capturedOpponent: PlayerColor | null = null;
+  let capturedCount = 0;
   if (isOuterTrackProgress(nextProgress)) {
     const targetTrack = getOuterTrackIndex(color, nextProgress)!;
     if (!SAFE_TRACK_INDICES.has(targetTrack)) {
@@ -468,6 +470,7 @@ export function resolveLudoMove(params: {
           ) {
             nextTokens[other][j] = -1;
             capturedOpponent = other;
+            capturedCount += 1;
           }
         }
       }
@@ -475,8 +478,8 @@ export function resolveLudoMove(params: {
   }
 
   let unlockedHomeGate = false;
-  if (capturedOpponent) {
-    nextCaptures[color] = prevCaptures + 1;
+  if (capturedCount > 0) {
+    nextCaptures[color] = prevCaptures + capturedCount;
     if (prevCaptures === 0) unlockedHomeGate = true;
   }
 
@@ -549,6 +552,7 @@ export function resolveLudoMove(params: {
     extraRoll,
     nextConsecutiveSixes,
     capturedOpponent,
+    capturedCount,
     reachedHome,
     unlockedHomeGate,
     eventText,

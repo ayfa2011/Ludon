@@ -153,6 +153,11 @@
         "joinedAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore TTL expiration timestamp for automatic cleanup of room member snapshots."
         }
       },
       "required": ["uid", "displayName", "avatarData", "joinedAt"]
@@ -211,6 +216,11 @@
         "lastSeenAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore TTL expiration timestamp for automatic cleanup of heartbeat presence records."
         }
       },
       "required": ["uid", "online", "lastSeenAt"]

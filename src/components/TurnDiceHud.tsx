@@ -125,11 +125,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
       };
     }
 
-    const updatedAtMs = room.updatedAt?.toMillis?.();
-    const effectiveDeadlineMs =
-      typeof updatedAtMs === 'number' && Number.isFinite(updatedAtMs)
-        ? updatedAtMs + TURN_DURATION_MS
-        : room.turnDeadlineMs;
+    const effectiveDeadlineMs = room.turnDeadlineMs;
 
     const tick = () => {
       const estimatedServerNow = getEstimatedServerNowMs();
@@ -204,7 +200,6 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
     room.turnColor,
     room.turnDeadlineMs,
     room.awaitingMove,
-    room.updatedAt,
     isMyTurn,
     isHost,
     myColor,
@@ -278,12 +273,12 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
             type="button"
             onClick={onToggleSound}
             aria-label="Toggle sound"
-            className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 active:scale-90 transition-all cursor-pointer"
+            className="min-h-[40px] min-w-[40px] w-10 h-10 flex items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 active:scale-90 transition-all cursor-pointer"
           >
             {soundEnabled ? (
-              <Volume2 className="w-3.5 h-3.5" />
+              <Volume2 className="w-4 h-4" />
             ) : (
-              <VolumeX className="w-3.5 h-3.5" />
+              <VolumeX className="w-4 h-4" />
             )}
           </button>
 

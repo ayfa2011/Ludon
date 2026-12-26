@@ -260,4 +260,51 @@ describe('Helpers: legal moves, best move AI, final placements', () => {
     );
     assert.deepEqual(ranked, ['red', 'green', 'yellow', 'blue']);
   });
+
+  it('captures multiple stacked opponent tokens on the same unsafe square and increments capture count accurately', () => {
+    const tokens = emptyTokens();
+    tokens.red[0] = 2; // moving +3 -> track index 5 (unsafe)
+    tokens.green[0] = 44; // 13 + 44 = 57 % 52 = 5
+    tokens.green[1] = 44; // second green token stacked on same unsafe square
+    tokens.yellow[0] = 31; // 26 + 31 = 57 % 52 = 5 (third opponent token on same square)
+    tokens.blue[0] = 18; // 39 + 18 = 57 % 52 = 5
+
+    const res = resolveLudoMove({
+      tokens,
+      captures: emptyCaptures(),
+      placements: [],
+      seats: { red: 'u1', green: 'u2', yellow: 'u3', blue: 'u4' },
+      color: 'red',
+      tokenId: 0,
+      dice: 3,
+      consecutiveSixes: 0,
+      playerName: 'Asha',
+    });
+
+    assert.ok(res);
+    assert.equal(res.capturedCount, 4);
+    assert.equal(res.nextCaptures.red, 4);
+    assert.equal(res.unlockedHomeGate, true);
+    assert.equal(res.nextTokens.green[0], -1);
+    assert.equal(res.nextTokens.green[1], -1);
+    assert.equal(res.nextTokens.yellow[0], -1);
+    assert.equal(res.nextTokens.blue[0], -1);
+    assert.equal(res.extraRoll, true);
+    assert.equal(res.nextTurnColor, 'red');
+  });
+
+  it('uses updated multi-capture totals to break podium placement ties cleanly', () => {
+    const tokens = emptyTokens();
+    tokens.red = [15, -1, -1, -1];
+    tokens.yellow = [15, -1, -1, -1];
+
+    const ranked = computeFinalPlacements(
+      { red: 'u1', green: null, yellow: 'u2', blue: null },
+      tokens,
+      { red: 3, green: 0, yellow: 1, blue: 0 },
+      []
+    );
+    assert.deepEqual(ranked, ['red', 'yellow']);
+  });
 });
+

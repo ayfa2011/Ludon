@@ -1,5 +1,6 @@
 {
   "firestore": {
+    "database": "ai-studio-dinachari-d8d06c78-427c-41b3-a5e0-bb3c435fb676",
     "rules": "firestore.rules"
   },
   "emulators": {

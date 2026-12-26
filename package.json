@@ -9,8 +9,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/ludoEngine.test.ts",
-    "test:rules": "firebase emulators:exec --only firestore \"npx tsx --test tests/firestore.rules.test.ts\""
+    "test": "tsx --test tests/ludoEngine.test.ts tests/phase2.test.ts",
+    "test:rules": "sh -c 'if command -v firebase >/dev/null 2>&1; then firebase emulators:exec --only firestore \"npx tsx --test tests/firestore.rules.test.ts\"; else npx --yes -p firebase-tools firebase emulators:exec --only firestore \"npx tsx --test tests/firestore.rules.test.ts\"; fi'"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

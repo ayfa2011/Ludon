@@ -43,6 +43,7 @@ interface UseRoomSyncParams {
   soundEnabledRef: React.MutableRefObject<boolean>;
   turnWriteInFlightRef: React.MutableRefObject<boolean>;
   onResetTurnRetry: () => void;
+  onResetLobbyRetry?: () => void;
   onResetActionError: () => void;
   onResetDiceAnim: () => void;
   onStopDiceAnim: () => void;
@@ -65,6 +66,7 @@ export function useRoomSync({
   soundEnabledRef,
   turnWriteInFlightRef,
   onResetTurnRetry,
+  onResetLobbyRetry,
   onResetActionError,
   onResetDiceAnim,
   onStopDiceAnim,
@@ -84,6 +86,7 @@ export function useRoomSync({
   const prevEventRef = useRef<string>('');
   const prevRoundStateRef = useRef<string>('');
   const prevRoundNumberRef = useRef<number>(0);
+  const prevTurnColorRef = useRef<PlayerColor | ''>('');
   const prevAwaitingMoveRef = useRef<boolean>(false);
   const prevTokensRef = useRef<Record<PlayerColor, number[]> | null>(null);
   const prevCapturesRef = useRef<Record<PlayerColor, number>>({
@@ -166,8 +169,9 @@ export function useRoomSync({
       }
       if (
         document.hidden ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false) ||
         turnWriteInFlightRef.current ||
-        Date.now() - lastServerAckAtRef.current < 18000
+        Date.now() - lastServerAckAtRef.current < 40000
       ) {
         return;
       }
@@ -193,7 +197,7 @@ export function useRoomSync({
       if (diverged) {
         triggerResync();
       }
-    }, 18000);
+    }, 40000);
 
     return () => {
       cancelled = true;
@@ -210,9 +214,11 @@ export function useRoomSync({
     onResetBoardAnimation(null);
     if (syncRetryGen === 0) {
       onResetActionError();
+      onResetLobbyRetry?.();
       prevTokensRef.current = null;
       prevRoundStateRef.current = '';
       prevRoundNumberRef.current = 0;
+      prevTurnColorRef.current = '';
       prevAwaitingMoveRef.current = false;
       prevEventRef.current = '';
       prevUpdatedAtMsRef.current = 0;
@@ -268,8 +274,20 @@ export function useRoomSync({
           calibrateServerClockOffset(updatedAtMs, Date.now());
         }
         if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) {
+          const stateProgressed =
+            hasLiveSnapshotRef.current &&
+            (data.roundState !== prevRoundStateRef.current ||
+              data.roundNumber !== prevRoundNumberRef.current ||
+              data.turnColor !== prevTurnColorRef.current ||
+              data.awaitingMove !== prevAwaitingMoveRef.current ||
+              (updatedAtMs > 0 && updatedAtMs !== prevUpdatedAtMsRef.current));
           hasLiveSnapshotRef.current = true;
           onServerAckDiceClear();
+          if (stateProgressed) {
+            onResetTurnRetry();
+            onResetLobbyRetry?.();
+            onResetActionError();
+          }
         }
         if (updatedAtMs > 0) {
           prevUpdatedAtMsRef.current = updatedAtMs;
@@ -290,6 +308,7 @@ export function useRoomSync({
         prevEventRef.current = data.lastEvent;
         prevRoundStateRef.current = data.roundState;
         prevRoundNumberRef.current = data.roundNumber;
+        prevTurnColorRef.current = data.turnColor;
         prevAwaitingMoveRef.current = data.awaitingMove;
 
         setRoom(data);
@@ -331,6 +350,7 @@ export function useRoomSync({
     currentUser.uid,
     syncRetryGen,
     onResetTurnRetry,
+    onResetLobbyRetry,
     onResetActionError,
     onResetDiceAnim,
     onStopDiceAnim,
@@ -429,9 +449,8 @@ export function useRoomSync({
       if (!uid || uid === currentUser.uid) return false;
       const p = presenceMap[uid];
       if (!p) {
-        return Date.now() - roomEnteredAtRef.current > 25000;
+        return Date.now() - roomEnteredAtRef.current > HOST_OFFLINE_THRESHOLD_MS;
       }
-      if (p.online === false) return true;
       const lastSeenMs = p.lastSeenAt?.toMillis?.() ?? 0;
       if (
         lastSeenMs > 0 &&
@@ -445,7 +464,7 @@ export function useRoomSync({
     [presenceMap, currentUser.uid]
   );
 
-  // Automatic deterministic host handover when current host disconnects/powers off
+  // Automatic deterministic host handover only after the 3-minute grace period
   useEffect(() => {
     if (!room || room.status !== 'open' || room.hostUid === currentUser.uid) {
       return;
@@ -475,9 +494,7 @@ export function useRoomSync({
       const p = presenceMap[hostUid];
       const lastSeenMs = p?.lastSeenAt?.toMillis?.() ?? 0;
       const offlineForMs =
-        p?.online === false
-          ? HOST_OFFLINE_THRESHOLD_MS
-          : lastSeenMs > 0
+        lastSeenMs > 0
           ? getEstimatedServerNowMs() - lastSeenMs
           : Date.now() - roomEnteredAtRef.current;
 
