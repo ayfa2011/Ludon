@@ -181,6 +181,40 @@ service cloud.firestore {
       return ts is timestamp && ts > request.time && ts <= request.time + duration.value(8, 'd');
     }
 
+    // A new room has a fixed initial state. Compare the initial maps directly
+    // so creation stays below Firestore's rule expression limit.
+    function isValidNewRoom(data, roomCode) {
+      return data.keys().hasAll([
+          'roomCode', 'hostUid', 'status', 'roundState', 'roundNumber',
+          'memberUids', 'seats', 'tokens', 'captures', 'placements',
+          'turnColor', 'diceValue', 'awaitingMove', 'consecutiveSixes',
+          'turnDeadlineMs', 'lastEvent', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode', 'hostUid', 'status', 'roundState', 'roundNumber',
+          'memberUids', 'seats', 'tokens', 'captures', 'placements',
+          'turnColor', 'diceValue', 'awaitingMove', 'consecutiveSixes',
+          'turnDeadlineMs', 'lastEvent', 'createdAt', 'updatedAt', 'expiresAt'
+        ])
+        && data.roomCode == roomCode
+        && data.hostUid == request.auth.uid
+        && isValidId(data.hostUid)
+        && data.status == 'open' && data.roundState == 'lobby' && data.roundNumber == 1
+        && data.memberUids == [request.auth.uid]
+        && data.seats == {'red': request.auth.uid, 'green': null, 'yellow': null, 'blue': null}
+        && data.tokens == {
+          'red': [-1, -1, -1, -1], 'green': [-1, -1, -1, -1],
+          'yellow': [-1, -1, -1, -1], 'blue': [-1, -1, -1, -1]
+        }
+        && data.captures == {'red': 0, 'green': 0, 'yellow': 0, 'blue': 0}
+        && data.placements == [] && data.turnColor == 'red' && data.diceValue == 6
+        && data.awaitingMove == false && data.consecutiveSixes == 0
+        && data.turnDeadlineMs is number
+        && data.lastEvent is string && data.lastEvent.size() <= 140
+        && data.createdAt == request.time && data.updatedAt == request.time
+        && (!('expiresAt' in data) || isValidExpiresAt(data.expiresAt));
+    }
+
     function isValidRoomPresence(data) {
       return data.keys().hasAll(['uid', 'online', 'lastSeenAt'])
         && data.keys().hasOnly(['uid', 'online', 'lastSeenAt', 'expiresAt'])
@@ -536,17 +570,33 @@ service cloud.firestore {
 
       allow create: if isSignedIn()
         && isValidRoomCode(roomCode)
-        && isValidLudoRoom(incoming())
-        && incoming().roomCode == roomCode
-        && incoming().hostUid == request.auth.uid
-        && incoming().status == 'open'
-        && incoming().roundState == 'lobby'
-        && incoming().roundNumber == 1
-        && incoming().memberUids.size() == 1
-        && incoming().memberUids[0] == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && (!('expiresAt' in incoming()) || isValidExpiresAt(incoming().expiresAt));
+        && isValidNewRoom(incoming(), roomCode);
+
+      // Joining changes only lobby membership and seating. Validate those
+      // fields directly so invited guests can join within the rules budget.
+      function canJoinLobby() {
+        let prev = resource.data;
+        let next = request.resource.data;
+        return isSignedIn() && isValidRoomCode(roomCode)
+          && prev.status == 'open' && prev.roundState == 'lobby'
+          && !(request.auth.uid in prev.memberUids)
+          && prev.memberUids.size() < 4
+          && next.memberUids.hasAll(prev.memberUids)
+          && next.memberUids.size() == prev.memberUids.size() + 1
+          && request.auth.uid in next.memberUids
+          && isValidMemberUidsList(next.memberUids)
+          && isValidSeatsMap(next.seats, next.memberUids)
+          && (prev.seats.red == null || next.seats.red == prev.seats.red)
+          && (prev.seats.green == null || next.seats.green == prev.seats.green)
+          && (prev.seats.yellow == null || next.seats.yellow == prev.seats.yellow)
+          && (prev.seats.blue == null || next.seats.blue == prev.seats.blue)
+          && request.auth.uid in [next.seats.red, next.seats.green, next.seats.yellow, next.seats.blue]
+          && next.turnColor in ['red', 'green', 'yellow', 'blue']
+          && next.lastEvent is string && next.lastEvent.size() <= 140
+          && next.updatedAt == request.time
+          && next.diff(prev).affectedKeys().hasOnly(['memberUids', 'seats', 'turnColor', 'lastEvent', 'updatedAt']);
+      }
+      allow update: if canJoinLobby();
 
       allow update: if isSignedIn()
         && isValidRoomCode(roomCode)

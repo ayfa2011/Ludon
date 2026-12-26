@@ -228,6 +228,25 @@ describe('Firestore security rules', () => {
     await assertSucceeds(setDoc(doc(hostDb, 'rooms', ROOM_CODE), baseRoom()));
   });
 
+  it('allows anonymous guests to host and join a lobby by room code', async () => {
+    const hostDb = testEnv.authenticatedContext('host1', {
+      firebase: { sign_in_provider: 'anonymous', identities: {} },
+    }).firestore();
+    const guestDb = testEnv.authenticatedContext('guest1', {
+      firebase: { sign_in_provider: 'anonymous', identities: {} },
+    }).firestore();
+    await assertSucceeds(setDoc(doc(hostDb, 'rooms', ROOM_CODE), baseRoom()));
+    await assertSucceeds(updateDoc(doc(guestDb, 'rooms', ROOM_CODE), {
+      memberUids: ['host1', 'guest1'],
+      seats: { red: 'host1', green: null, yellow: 'guest1', blue: null },
+      lastEvent: 'Guest joined',
+      updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(guestDb, 'rooms', ROOM_CODE), {
+      hostUid: 'guest1', updatedAt: serverTimestamp(),
+    }));
+  });
+
   it('allows atomic writeBatch creating room, member, and presence docs simultaneously', async () => {
     const hostDb = testEnv.authenticatedContext('host1').firestore();
     const batch = writeBatch(hostDb);
