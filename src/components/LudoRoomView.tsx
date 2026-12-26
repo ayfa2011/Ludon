@@ -1342,16 +1342,12 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
             {isHost ? (
               <button
                 type="button"
-                disabled={room.memberUids.length < 2 || busy}
+                disabled={room.memberUids.length < 1 || busy}
                 onClick={() => handleStartOrRematch(false)}
                 className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer"
               >
                 <Play className="w-4 h-4 fill-current" />
-                <span>
-                  {room.memberUids.length < 2
-                    ? 'Need 1+ Players to Start'
-                    : 'Start Match'}
-                </span>
+                <span>Start Match</span>
               </button>
             ) : (
               <div className="flex-1 text-xs font-medium text-slate-500 dark:text-slate-400 text-center py-2">
@@ -2107,7 +2103,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               {isHost ? (
                 <>
-                  {room.memberUids.length >= 2 && (
+                  {room.memberUids.length >= 1 && (
                     <button
                       type="button"
                       disabled={busy}
@@ -2122,11 +2118,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
                     type="button"
                     disabled={busy}
                     onClick={handleBackToLobby}
-                    className={`min-h-[48px] px-4 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50 ${
-                      room.memberUids.length < 2
-                        ? 'flex-1 bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 text-white'
-                        : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
-                    }`}
+                    className="min-h-[48px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
                   >
                     <Users className="w-4 h-4" />
                     <span>Back to Lobby</span>

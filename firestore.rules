@@ -713,7 +713,7 @@ service cloud.firestore {
             ])
             && next.hostUid == prev.hostUid
             && request.auth.uid == prev.hostUid
-            && prev.memberUids.size() >= 2
+            && prev.memberUids.size() >= 1
             && (prev.roundState == 'lobby' || prev.roundState == 'round_over')
             && next.roundState == 'active'
             && next.roundNumber >= prev.roundNumber

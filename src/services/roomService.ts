@@ -194,7 +194,7 @@ export function formatFirestoreErrorMessage(
     if (parsed && typeof parsed.error === 'string') {
       const lower = parsed.error.toLowerCase();
       if (lower.includes('permission')) {
-        return 'Sync check failed. Reconnecting to room...';
+        return '';
       }
       if (lower.includes('offline') || lower.includes('network')) {
         return 'Network unavailable. Retrying sync...';
@@ -203,6 +203,10 @@ export function formatFirestoreErrorMessage(
     }
   } catch {
     // Plain error message
+  }
+  const plainLower = error.message.toLowerCase();
+  if (plainLower.includes('permission')) {
+    return '';
   }
   return error.message;
 }
@@ -713,8 +717,8 @@ export async function startOrRematchRoom(
   room: LudoRoomDoc,
   isRematch: boolean
 ): Promise<{ started: boolean; alreadyStarted: boolean }> {
-  if (room.memberUids.length < 2) {
-    throw new Error('At least 2 players are required to start.');
+  if (room.memberUids.length < 1) {
+    throw new Error('At least 1 player is required to start.');
   }
 
   const roomRef = doc(db, 'rooms', room.roomCode);
