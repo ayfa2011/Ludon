@@ -1,8 +1,20 @@
 import { PlayerColor } from '../types';
 
-// Clockwise visual order matching the board image:
+// Clockwise visual order matching the base board:
 // Red (Bottom-Left) -> Green (Top-Left) -> Yellow (Top-Right) -> Blue (Bottom-Right)
 export const PLAYER_ORDER: PlayerColor[] = ['red', 'green', 'yellow', 'blue'];
+
+// Rotation in degrees so the player's own corner always moves to Bottom-Left
+export const BOARD_ROTATION_DEG: Record<PlayerColor, number> = {
+  red: 0,
+  green: -90,
+  yellow: 180,
+  blue: 90,
+};
+
+export function getBoardRotationDeg(color: PlayerColor | null | undefined): number {
+  return color ? BOARD_ROTATION_DEG[color] : 0;
+}
 
 // 52-cell outer clockwise track [row, col] on 15x15 grid matching image_ba7d70ac.png
 export const OUTER_TRACK: [number, number][] = [

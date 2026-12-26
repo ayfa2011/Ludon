@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   runTransaction,
   serverTimestamp,
   setDoc,
@@ -728,6 +729,172 @@ export async function commitTokenMoveTransaction(params: {
     return { committed };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomCode}`);
+  }
+}
+
+export async function fetchRoomFromServer(
+  roomCode: string
+): Promise<LudoRoomDoc | null> {
+  try {
+    const snap = await getDocFromServer(doc(db, 'rooms', roomCode));
+    if (!snap.exists()) return null;
+    return snap.data() as LudoRoomDoc;
+  } catch {
+    return null;
+  }
+}
+
+export async function commitHumanDiceRoll(params: {
+  room: LudoRoomDoc;
+  rolled: number;
+  resolvePlayerName: (uid: string | null | undefined, color: PlayerColor) => string;
+}): Promise<boolean> {
+  const { room, rolled, resolvePlayerName } = params;
+  if (
+    room.status !== 'open' ||
+    room.roundState !== 'active' ||
+    room.awaitingMove !== false
+  ) {
+    return false;
+  }
+
+  const roomRef = doc(db, 'rooms', room.roomCode);
+  const turnUid = room.seats[room.turnColor];
+  const playerName = resolvePlayerName(turnUid, room.turnColor);
+  const nextSixes = rolled === 6 ? room.consecutiveSixes + 1 : 0;
+  const nextDeadline = Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS);
+
+  let payload: Record<string, unknown>;
+  if (nextSixes >= 3) {
+    const nextTurn = getNextActiveColor(
+      room.seats,
+      room.placements,
+      room.turnColor
+    );
+    payload = {
+      diceValue: rolled,
+      awaitingMove: false,
+      consecutiveSixes: 0,
+      turnColor: nextTurn,
+      turnDeadlineMs: nextDeadline,
+      lastEvent: `${playerName} rolled three 6s — turn forfeited`.slice(0, 140),
+      updatedAt: serverTimestamp(),
+    };
+  } else {
+    const legal = getLegalTokenIds(
+      room.tokens,
+      room.turnColor,
+      rolled,
+      room.captures[room.turnColor] ?? 0
+    );
+
+    if (legal.length === 0) {
+      const nextTurn = getNextActiveColor(
+        room.seats,
+        room.placements,
+        room.turnColor
+      );
+      payload = {
+        diceValue: rolled,
+        awaitingMove: false,
+        consecutiveSixes: 0,
+        turnColor: nextTurn,
+        turnDeadlineMs: nextDeadline,
+        lastEvent: `${playerName} rolled ${rolled} — no moves`.slice(0, 140),
+        updatedAt: serverTimestamp(),
+      };
+    } else if (legal.length === 1) {
+      const resolution = resolveLudoMove({
+        tokens: room.tokens,
+        captures: room.captures,
+        placements: room.placements,
+        seats: room.seats,
+        color: room.turnColor,
+        tokenId: legal[0],
+        dice: rolled,
+        consecutiveSixes: nextSixes,
+        playerName,
+      });
+      if (!resolution) return false;
+      payload = {
+        diceValue: rolled,
+        tokens: resolution.nextTokens,
+        captures: resolution.nextCaptures,
+        placements: resolution.nextPlacements,
+        roundState: resolution.nextRoundState,
+        turnColor: resolution.nextTurnColor,
+        awaitingMove: false,
+        consecutiveSixes: resolution.nextConsecutiveSixes,
+        turnDeadlineMs: nextDeadline,
+        lastEvent: resolution.eventText.slice(0, 140),
+        updatedAt: serverTimestamp(),
+      };
+    } else {
+      payload = {
+        diceValue: rolled,
+        awaitingMove: true,
+        consecutiveSixes: nextSixes,
+        turnDeadlineMs: nextDeadline,
+        lastEvent: `${playerName} rolled ${rolled}`.slice(0, 140),
+        updatedAt: serverTimestamp(),
+      };
+    }
+  }
+
+  try {
+    await updateDoc(roomRef, payload);
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.roomCode}`);
+  }
+}
+
+export async function commitHumanTokenMove(params: {
+  room: LudoRoomDoc;
+  tokenId: number;
+  resolvePlayerName: (uid: string | null | undefined, color: PlayerColor) => string;
+}): Promise<boolean> {
+  const { room, tokenId, resolvePlayerName } = params;
+  if (
+    room.status !== 'open' ||
+    room.roundState !== 'active' ||
+    room.awaitingMove !== true
+  ) {
+    return false;
+  }
+
+  const turnUid = room.seats[room.turnColor];
+  const playerName = resolvePlayerName(turnUid, room.turnColor);
+  const resolution = resolveLudoMove({
+    tokens: room.tokens,
+    captures: room.captures,
+    placements: room.placements,
+    seats: room.seats,
+    color: room.turnColor,
+    tokenId,
+    dice: room.diceValue,
+    consecutiveSixes: room.consecutiveSixes,
+    playerName,
+  });
+  if (!resolution) return false;
+
+  const roomRef = doc(db, 'rooms', room.roomCode);
+  try {
+    await updateDoc(roomRef, {
+      tokens: resolution.nextTokens,
+      captures: resolution.nextCaptures,
+      placements: resolution.nextPlacements,
+      roundState: resolution.nextRoundState,
+      turnColor: resolution.nextTurnColor,
+      awaitingMove: false,
+      consecutiveSixes: resolution.nextConsecutiveSixes,
+      turnDeadlineMs: Math.round(getEstimatedServerNowMs() + TURN_DURATION_MS),
+      lastEvent: resolution.eventText.slice(0, 140),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.roomCode}`);
   }
 }
 

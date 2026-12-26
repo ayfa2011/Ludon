@@ -84,6 +84,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
   onRecoverStuckTurn,
 }) => {
   const [secondsLeft, setSecondsLeft] = useState<number>(25);
+  const [showSyncingLabel, setShowSyncingLabel] = useState<boolean>(false);
   const timeoutAttemptRef = useRef<{ key: string; at: number }>({
     key: '',
     at: 0,
@@ -92,6 +93,17 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
     key: '',
     perfAt: 0,
   });
+
+  useEffect(() => {
+    if (!isTurnSubmitting) {
+      setShowSyncingLabel(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShowSyncingLabel(true);
+    }, 1100);
+    return () => window.clearTimeout(timer);
+  }, [isTurnSubmitting]);
 
   // Turn countdown + server-offset-aligned timeout & deadlock recovery
   useEffect(() => {
@@ -121,7 +133,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
       );
       setSecondsLeft((prev) => (prev === remaining ? prev : remaining));
 
-      if (isAnimatingMove || isTurnSubmitting) return;
+      if (isRollingAnim || isAnimatingMove || isTurnSubmitting) return;
 
       const perfNow =
         typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -190,6 +202,7 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
     isMyTurn,
     isHost,
     myColor,
+    isRollingAnim,
     isAnimatingMove,
     isTurnSubmitting,
     legalTokenCount,
@@ -230,9 +243,11 @@ export const TurnDiceHud: React.FC<TurnDiceHudProps> = ({
               </span>
             </div>
             <div className="text-[10px] leading-tight text-slate-500 dark:text-slate-400 truncate">
-              {isAnimatingMove
+              {isRollingAnim
+                ? 'Rolling...'
+                : isAnimatingMove
                 ? 'Moving...'
-                : isTurnSubmitting
+                : showSyncingLabel
                 ? 'Syncing...'
                 : !isMyTurn
                 ? 'Waiting...'
