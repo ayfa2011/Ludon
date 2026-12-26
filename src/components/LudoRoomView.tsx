@@ -1445,7 +1445,7 @@ export const LudoRoomView: React.FC<LudoRoomViewProps> = ({
           {/* Rotatable 15x15 Board + Aligned 1:1 Coordinate Overlay */}
           <div
             style={{ transform: `rotate(${boardRotationDeg}deg)` }}
-            className="relative w-full h-full will-change-transform transition-transform duration-300 ease-out"
+            className="relative w-full h-full will-change-transform transform-gpu touch-manipulation transition-transform duration-300 ease-out"
           >
             <LudoBoardSvg uprightRotationDeg={-boardRotationDeg} />
 
