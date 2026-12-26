@@ -4,6 +4,8 @@ on:
   push:
     branches: ['main', 'master']
   workflow_dispatch:
+  pull_request:
+    branches: ['main', 'master']
 
 permissions:
   contents: read
@@ -11,11 +13,40 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Setup Java for Firestore emulator
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install dependencies
+        run: npm ci
+      - name: Verify Firebase configuration
+        run: node scripts/check-project-config.mjs
+      - name: Check TypeScript
+        run: npm run lint
+      - name: Test game logic
+        run: npm test
+      - name: Test Firestore security rules
+        run: npx --yes --package firebase-tools@15.33.0 firebase emulators:exec --only firestore --project ludo-link-rules-test "npx tsx --test tests/firestore.rules.test.ts"
+
   build:
+    if: github.event_name != 'pull_request'
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
